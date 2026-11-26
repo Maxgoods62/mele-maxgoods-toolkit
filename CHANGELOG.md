@@ -85,6 +85,8 @@ mele-mcp, an MCP server on LegendaryExplorerCore 6.5, with 91 tools:
   `--install` and `--uninstall` take `--game` too.
 - lectool: `coalesced` reads LE3's `Coalesced.bin` and `Default_<DLC>.bin`.
 - lectool: `cubeshrink` makes the faces of a `TextureCube` smaller, in place, as DXT1 or DXT5 with a full mip chain.
+- lectool: `texshrink` makes a `Texture2D` smaller, in place, by dropping its top mips; the mips it keeps are not
+  re-encoded, and a mip from a `.tfc` is copied into the package.
 - lectool: `forcepackage` gives ported art back the game's own paths (`ForcedExport`), so texture overrides reach it.
 - lectool: `morphface` gives a `BioMorphFace` the look of another, in place: LOD0 and LOD1 vertices, bones and material
   parameters. The donor may be a face of another game. `--sha1` stops the run on any other donor look.

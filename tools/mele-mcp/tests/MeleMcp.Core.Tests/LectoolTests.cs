@@ -81,6 +81,10 @@ public class LectoolTests
     public void CubeShrink_BadFormat_ExitsOne() =>
         AssertError("usage: cubeshrink", "cubeshrink", Path.Combine(work, "x.pcc"), "Pkg.Cube", "256", "BC4");
 
+    [TestMethod]
+    public void TexShrink_BadSize_ExitsOne() =>
+        AssertError("usage: texshrink", "texshrink", Path.Combine(work, "x.pcc"), "Pkg.Tex", "big");
+
     /// <summary>lectool had no install guard: 2dapart deleted its output before it even opened its source.</summary>
     [TestMethod]
     public void WriteCommands_RefuseAFileInTheInstall_AndLeaveItAlone()
@@ -100,6 +104,7 @@ public class LectoolTests
             ["actortype", Missing("r.yaml"), Missing("t.pcc"), Missing("l.pcc"), gameFile],
             ["buildsound", Missing("donor.pcc"), "cue", Missing("x.ogg"), "1", "1", "1", gameFile, "new", "title"],
             ["cubeshrink", gameFile, "Pkg.Cube", "256", "DXT1"],
+            ["texshrink", gameFile, "Pkg.Tex", "1024"],
             ["forcepackage", gameFile, "Pkg"],
             ["texpng", Missing("src.pcc"), "1", gameFile],
             ["ogg", Missing("a.wav"), gameFile],

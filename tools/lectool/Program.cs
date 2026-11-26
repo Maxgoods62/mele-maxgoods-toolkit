@@ -1100,6 +1100,99 @@ if (cmd == "2da") {
     }
     Console.WriteLine($"{cube.InstancedFullPath}\t6 faces {size}x{size} PF_{args[4]}, {wantMips} mips\t{total} bytes");
   }
+} else if (cmd == "texshrink") {
+  // texshrink <pcc> <texPath> <size> [--tfc-dir <folder>]: makes a Texture2D smaller, in place, by dropping its top mips
+  // until the top one is at most <size> on each side. The mips it keeps are the cooker's own, never re-encoded: same
+  // format, same LOD group. Each kept mip ends up in the package: one stored in a texture file cache (.tfc) is read from
+  // it and stored uncompressed in the package, and the texture then names no cache and is NeverStream, as cubeshrink's
+  // faces are. --tfc-dir reads cache files from that folder (the base game's, from a backup) before the installed game's.
+  // Reads the package back and checks the size, mip chain, format, LOD group and storage.
+  var tsArgs = args.ToList();
+  string tfcDir = null;
+  int tfcAt = tsArgs.IndexOf("--tfc-dir");
+  if (tfcAt >= 0 && tfcAt + 1 < tsArgs.Count) { tfcDir = tsArgs[tfcAt + 1]; tsArgs.RemoveRange(tfcAt, 2); }
+  if (tsArgs.Count != 4 || tsArgs.Any(a => a.StartsWith("--")) || !int.TryParse(tsArgs[3], out var size) || size < 1) {
+    Console.WriteLine("ERROR usage: texshrink <pcc> <texPath> <size> [--tfc-dir <folder>]"); Environment.Exit(1); return;
+  }
+  if (tfcDir != null && !Directory.Exists(tfcDir)) { Console.WriteLine($"ERROR --tfc-dir {tfcDir}: no such folder"); Environment.Exit(1); return; }
+  var extraTfcs = tfcDir == null ? null : Directory.GetFiles(tfcDir, "*.tfc").ToList();
+  var pkgPath = Writable(tsArgs[1]);
+  string texPath = tsArgs[2], format, lodText;
+  NameReference lodBefore;
+  int before, dropped, keptCount, tailAfter;
+  bool StoredHere(UTexture2D.Texture2DMipMap m) => m.StorageType is StorageTypes.pccUnc or StorageTypes.pccLZO or StorageTypes.pccZlib or StorageTypes.pccOodle;
+  using (var pkg = MEPackageHandler.OpenMEPackage(pkgPath, forceLoadFromDisk: true)) {
+    var tex = pkg.FindExport(texPath);
+    if (tex is not { ClassName: "Texture2D" }) { Console.WriteLine($"ERROR {texPath}: not a Texture2D export of {Path.GetFileName(pkgPath)}"); Environment.Exit(1); return; }
+    before = tex.DataSize;
+    var props = tex.GetProperties();
+    format = props.GetProp<EnumProperty>("Format")?.Value.Instanced;
+    lodBefore = props.GetProp<EnumProperty>("LODGroup")?.Value ?? default;
+    var cacheName = props.GetProp<NameProperty>("TextureFileCacheName")?.Value.Instanced;
+    var bin = ObjectBinary.From<UTexture2D>(tex);
+    var kept = bin.Mips.SkipWhile(m => m.SizeX > size || m.SizeY > size).ToList();
+    dropped = bin.Mips.Count - kept.Count;
+    if (kept.Count == 0) { Console.WriteLine($"ERROR {texPath}: no mip of at most {size}x{size} (the smallest is {bin.Mips[^1].SizeX}x{bin.Mips[^1].SizeY})"); Environment.Exit(1); return; }
+    // StorageTypes.empty exactly: LEC's IsEmpty also holds for every mip in a cache file (it tests one flag bit of two).
+    if (kept.Any(m => m.StorageType == StorageTypes.empty)) { Console.WriteLine($"ERROR {texPath}: a mip of at most {size} is an empty stub the cooker left out: there is nothing to keep"); Environment.Exit(1); return; }
+    for (int i = 0; i < kept.Count; i++) {
+      var m = kept[i];
+      if (StoredHere(m)) continue;
+      // A mip in a cache file: its bytes, decompressed, into the package.
+      if (string.IsNullOrEmpty(cacheName)) { Console.WriteLine($"ERROR {texPath}: mip {m.SizeX}x{m.SizeY} is stored outside the package ({m.StorageType}) but the texture names no cache file"); Environment.Exit(1); return; }
+      byte[] data;
+      try { data = Texture2D.GetTextureData(pkg.Game, m.Mip, m.StorageType, true, m.UncompressedSize, m.CompressedSize, m.DataOffset, cacheName, null, extraTfcs, pkgPath); }
+      catch (Exception ex) { Console.WriteLine($"ERROR {texPath}: mip {m.SizeX}x{m.SizeY} from {cacheName}.tfc: {ex.Message}"); Environment.Exit(1); return; }
+      Console.WriteLine($"note: mip {m.SizeX}x{m.SizeY} read from {cacheName}.tfc{(tfcDir != null && extraTfcs.Any(f => Path.GetFileNameWithoutExtension(f).Equals(cacheName, StringComparison.OrdinalIgnoreCase)) ? " in " + tfcDir : " of the game")} ({m.StorageType}, {data.Length} bytes)");
+      kept[i] = new UTexture2D.Texture2DMipMap(data, m.SizeX, m.SizeY);
+    }
+    bin.Mips = kept;
+    keptCount = kept.Count;
+    tex.WriteBinary(bin);
+    // The properties follow the mips: the top mip's size (the original size too: this is the texture now), the mip tail
+    // index moved down by the mips dropped (a texture cooked without mips keeps its own), no cache file, and NeverStream:
+    // every mip is in the package, the engine must never look elsewhere.
+    props = tex.GetProperties();
+    tailAfter = Math.Max(0, (props.GetProp<IntProperty>("MipTailBaseIdx")?.Value ?? 0) - dropped);
+    props.AddOrReplaceProp(new IntProperty(kept[0].SizeX, "SizeX"));
+    props.AddOrReplaceProp(new IntProperty(kept[0].SizeY, "SizeY"));
+    props.AddOrReplaceProp(new IntProperty(kept[0].SizeX, "OriginalSizeX"));
+    props.AddOrReplaceProp(new IntProperty(kept[0].SizeY, "OriginalSizeY"));
+    props.AddOrReplaceProp(new IntProperty(tailAfter, "MipTailBaseIdx"));
+    props.AddOrReplaceProp(new BoolProperty(true, "NeverStream"));
+    props.RemoveNamedProperty("TextureFileCacheName");
+    props.RemoveNamedProperty("TFCFileGuid");
+    props.RemoveNamedProperty("TFCFileGuidHiRes");
+    tex.WriteProperties(props);
+    SavePackage(pkg);
+  }
+  using (var back = MEPackageHandler.OpenMEPackage(pkgPath, forceLoadFromDisk: true)) {
+    var tex = back.FindExport(texPath);
+    var bin = ObjectBinary.From<UTexture2D>(tex);
+    var p = tex.GetProperties();
+    int w = bin.Mips[0].SizeX, h = bin.Mips[0].SizeY;
+    var lod = p.GetProp<EnumProperty>("LODGroup")?.Value ?? default;
+    lodText = lod.Name == null ? "none" : $"{lod.Instanced} (name {lod.Name} #{lod.Number})";
+    var errors = new List<string>();
+    if (w > size || h > size) errors.Add($"top mip {w}x{h}, over {size}");
+    if (bin.Mips.Count != keptCount) errors.Add($"{bin.Mips.Count} mips, {keptCount} kept");
+    // Each mip half the one before (the small DXT mips may be stored as 4, a block).
+    for (int i = 1; i < bin.Mips.Count; i++) {
+      int pw = bin.Mips[i - 1].SizeX, ph = bin.Mips[i - 1].SizeY, cw = bin.Mips[i].SizeX, ch = bin.Mips[i].SizeY;
+      bool Half(int prev, int cur) => cur == Math.Max(1, prev / 2) || (cur == 4 && prev <= 4);
+      if (!Half(pw, cw) || !Half(ph, ch)) { errors.Add($"mip {i} is {cw}x{ch} after {pw}x{ph}"); break; }
+    }
+    if (!bin.Mips.All(StoredHere)) errors.Add("a mip is not stored in the package");
+    if (p.GetProp<IntProperty>("SizeX")?.Value != w || p.GetProp<IntProperty>("SizeY")?.Value != h) errors.Add("SizeX/SizeY differ from the top mip");
+    if ((p.GetProp<IntProperty>("MipTailBaseIdx")?.Value ?? 0) != tailAfter) errors.Add($"MipTailBaseIdx is not {tailAfter}");
+    if (p.GetProp<BoolProperty>("NeverStream")?.Value != true) errors.Add("not NeverStream");
+    if (p.GetProp<NameProperty>("TextureFileCacheName") != null) errors.Add("still names a cache file");
+    if (p.GetProp<EnumProperty>("Format")?.Value.Instanced != format) errors.Add($"format {p.GetProp<EnumProperty>("Format")?.Value.Instanced}, was {format}");
+    if (lod.Name != lodBefore.Name || lod.Number != lodBefore.Number) errors.Add($"LOD group {lodText}, was {lodBefore.Instanced} (name {lodBefore.Name} #{lodBefore.Number})");
+    foreach (var e in errors) Console.WriteLine($"ERROR {texPath}: read back: {e}");
+    if (errors.Count > 0) Environment.Exit(1);
+    Console.WriteLine($"{tex.UIndex}\t{tex.InstancedFullPath}\t{w}x{h} {format}, {bin.Mips.Count} mips, all in the package\tLODGroup {lodText}\t{dropped} top mips dropped, {before} -> {tex.DataSize} bytes");
+  }
 } else if (cmd == "forcepackage") {
   // forcepackage <pcc> <package> [--move-out <path>]...: marks a top-level Package export and every export under it
   // ForcedExport, as the game's own levels store shared art. Each object then loads under its own path (BIOG_NOR.Base.X,

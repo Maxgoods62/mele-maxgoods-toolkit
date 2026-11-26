@@ -1,7 +1,7 @@
 # lectool
 
 lectool is a small command-line program on Legendary Explorer Core (LEC). This page covers when to use it, how to build
-and run it, and all 26 commands with their games.
+and run it, and all 27 commands with their games.
 
 ## When to use it
 
@@ -40,7 +40,7 @@ MELE_LE_DIR='<LE folder>' WSLENV="$WSLENV:MELE_LE_DIR" /mnt/c/tools/lectool/lect
 
 From WSL, name each variable you set in `WSLENV`, and pass paths as Windows paths (`wslpath -w`).
 
-There is no help command. An unknown command, a `--flag` that `buildsound` does not know, or a wrong number of arguments for `2dapart`, `2damerge`, `actortype`, `addactor`, `portmesh`, `texpng` or `ogg` prints `ERROR` and exits 1, so a build script that is newer than your lectool fails.
+There is no help command. An unknown command, a `--flag` that `buildsound` does not know, or a wrong number of arguments for `2dapart`, `2damerge`, `actortype`, `addactor`, `portmesh`, `texpng`, `texshrink` or `ogg` prints `ERROR` and exits 1, so a build script that is newer than your lectool fails.
 Commands with checks print `ERROR` lines and exit 1. A package that cannot be saved (a file another program holds open, a full disk) ends the command with an unhandled `PackageSaveException` and a non-zero exit code. A `uIndex` is an export's number, the first column of `pkglist`.
 
 `LE1` below means the command writes an LE1 package or reads LE1 data, whatever `LECGAME` says. `Any` means the code has
@@ -65,6 +65,7 @@ which keeps an AutoLoad package's classes loaded.
 | `portfx <srcPcc> <srcUIndex> <pcc> <newName>` | Any; source of any game | Ports any export, such as a `ParticleSystem`, with what it uses to the top level of an existing package. An object the target game can't load, such as an LE3 material that only LE3's `SFXGame.pcc` holds, is first copied from the source game's file that holds it. Exits 1, with `<pcc>` unchanged, on a relink error, a broken material or an import the target game can't load. Shaders port between LE1 and LE3 only. |
 | `addtexture <pcc> <name> <png> [--argb]` | Any | Adds a new top-level UI `Texture2D` from a PNG, as DXT5 with one mip. `--argb` stores it uncompressed, since DXT5 bands dark colours. |
 | `cubeshrink <pcc> <cubePath> <size> <DXT1\|DXT5>` | Any | Makes the six faces of a `TextureCube` smaller, in place: each face's top mip halved with a box filter down to `<size>`, then stored in the package in the new format with a full mip chain. DXT1 faces are made opaque. Reads the package back and checks every face. |
+| `texshrink <pcc> <texPath> <size> [--tfc-dir <folder>]` | Any | Makes a `Texture2D` smaller, in place, by dropping its top mips until the top one is at most `<size>` on each side. The mips it keeps are not re-encoded: same format, same LOD group. A kept mip stored in a `.tfc` is copied into the package, and the texture then names no cache and is `NeverStream`. `--tfc-dir` reads `.tfc` files from that folder before the game's. Reads the package back and checks it. |
 | `forcepackage <pcc> <package> [--move-out <path>]...` | Any | Marks a top-level `Package` export and everything under it `ForcedExport`, as the game's levels store shared art: its objects load under their own path, so the game uses its copy already in memory and a texture override (`.m3to`) matches them. `--move-out` first moves an export and its children to the top level, not forced. Run it after `portmesh`, `portfx` and `buildsound`, which clear the flag on every export of the file. |
 | `morphface <donor.pcc> <donorFace> <pcc> <face> [--mic <path>] [--sha1 <hex>]` | Any; donor of any game | Gives a `BioMorphFace` the donor's look, in place: LOD0 and LOD1 vertices, bones, and material values. It prints the look's SHA-1. |
 | `gfxpackage <src.pcc> <movie> <out.pcc> [--raw-data <file>] [--copy-textures] [--add-texture <name> <like>]... [--texture <name> <png\|#RRGGBB>]...` | `LECGAME` | Replaces `<out.pcc>` with a package holding a top-level copy of a `GFxMovieInfo` (a Scaleform UI movie), so `PanelResource="<out file name>.<movie name>"` opens it. |
