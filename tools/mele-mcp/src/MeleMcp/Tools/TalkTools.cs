@@ -33,6 +33,40 @@ public static class TalkTools
             return TalkTables.Get(parsed, package, id, textContains, limit);
         });
 
+    [McpServerTool(Name = "strings_shown", ReadOnly = true),
+     Description("Says what each LE1 text language code and gender shows for string ids, the way the game picks them: which DLC folders' "
+                 + "files are in the TOC (the installed AutoTOC's rules: one folder per mount), which AutoLoad.ini lines run (DLC_MOD_ folders, "
+                 + "by rising mount), per code the file each GlobalTalkTable line loads (<Pkg>_<code>.pcc, else _INT, else <Pkg>.pcc), the "
+                 + "copy of each file name the TOC keeps, male Shepard's <Export>_M table and female's <Export>, and the answering table "
+                 + "(NotForServer-flagged tables first, then the last loaded, then the base game). Proven in game: the file of RA, RU and INT, "
+                 + "the highest mount's copy, the male table. From the exe and the ASI sources: the rest. Findings: missing (shows empty), "
+                 + "expect (differs from the expect .tsv), line (a line loads nothing in a code or gender), mount (a folder stops the game at "
+                 + "boot, or the mod's folder shares its mount and is left out): errors; gender (male and female differ), pair (FR/FE, DE/GE, "
+                 + "IT/IE, PLPC/PL, RA/RU differ), script (Cyrillic or CJK in a Latin-script code), collision (another mod's own table answers "
+                 + "an id the mod defines), int-file (a <Pkg>_INT.pcc an English game reads first), copies and unlisted (a table file twice in "
+                 + "one folder, or where the TOC never lists it), mount (another folder left out at a shared mount), folder (a given folder "
+                 + "the game skips): warnings; override (a same-named copy of the mod's file answers, or another mod's table an id the mod "
+                 + "only uses), fallback (a code reads the English file), untranslated (shows the English text, not counted after a "
+                 + "collision), line (GlobalTalkTable numbers with a gap): infos. Reads only.")]
+    public static StringsShownResult StringsShown(
+        [Description("Game: LE1.")] string game,
+        [Description("The mod: moddesc.ini, a mod folder, a mod's folder name in M3's library, or one DLC folder. Its DLC folders count as "
+                     + "installed under their destdirs names at their own mounts, replacing installed folders of the same names.")] string? mod = null,
+        [Description("Comma-separated mod or DLC folders treated the same way, e.g. a translation mod to diagnose. A path that holds a comma "
+                     + "is taken whole when it exists.")] string? alsoInstalled = null,
+        [Description("Ids to check, e.g. '74220000-74220033,184267'; a value that names no id is refused. Default: every id the mod's "
+                     + "GlobalTlk packages define, and every id its files use (StringRef properties, '$<id>' in script bytecode, "
+                     + "sr<Name>=<id> in .m3cd files outside ';' lines, AutoLoad.ini NameStrRef). With no mod: every id the loaded DLC "
+                     + "tables define.")] string? ids = null,
+        [Description("Comma-separated codes. Default the 13 of the base game: INT, FR, FE, DE, GE, IT, IE, PLPC, PL, RA, RU, ES, JA. CS and HU "
+                     + "are taken when asked (Latin script, CS.tsv and HU.tsv). Any other code is refused.")] string? languages = null,
+        [Description("Include the game's installed DLC folders. False: the base game and the given mods only, for a build that must not "
+                     + "depend on this machine.")] bool installed = true,
+        [Description("Folder of <language>.tsv files as in a mod's src/tlk ('#' comments, id, tab, text): INT, FR, DE, IT, ES, PL, RU, JA, "
+                     + "CS, HU. FE shows FR.tsv, GE DE, IE IT, PLPC PL, RA RU; a <code>.tsv wins. Checks only the ids in the files.")] string? expect = null,
+        [Description("Maximum findings, and ids in strings, returned (the counts count all).")] int limit = 100)
+        => ToolErrors.Run(() => Core.StringsShown.Check(PackageTools.ParseGame(game), mod, alsoInstalled, ids, languages, installed, expect, limit));
+
     [McpServerTool(Name = "conv_read", ReadOnly = true),
      Description("Reads a BioConversation as a text graph: start entries, entries (NPC lines, speaker -1 = owner) with their wheel choices, "
                  + "replies (Shepard) with the entries they lead to, plot conditions/transitions, nExportID (link to the node's camera data), "

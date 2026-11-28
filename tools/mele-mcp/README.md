@@ -1,6 +1,6 @@
 # mele-mcp
 
-This page covers the toolkit's MCP server: how its parts fit, all 91 tools by area, its scripts, the dev loop and the
+This page covers the toolkit's MCP server: how its parts fit, all 92 tools by area, its scripts, the dev loop and the
 known traps. Build and setup steps are in [getting started](../../docs/getting-started.md).
 
 ## What it is
@@ -115,6 +115,7 @@ A strref is the numeric id of a string. On LE2 and LE3, `tlk_set` takes a full p
 |---|---|---|
 | `tlk_get` | Reads strings: LE1 from `BioTlkFile` exports, LE2 and LE3 from one loose `.tlk`. | All three |
 | `tlk_set` | Adds or replaces strings in the same two forms, with a backup. | All three |
+| `strings_shown` | Says what each text language and gender shows for a mod's strings, as the game picks the folder, the file and the table. Flags empty, wrong or mixed text (`expect` checks it against a folder of `.tsv` files), another mod's table answering the mod's ids, and folders, lines and files the game skips. Writes nothing. | LE1 only |
 
 ### Conversations
 

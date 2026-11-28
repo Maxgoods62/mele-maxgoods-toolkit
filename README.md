@@ -11,7 +11,7 @@ Code, from my instructions. I decide what to build and I test the results in the
 
 | Part | What it is |
 |---|---|
-| [mele-mcp](tools/mele-mcp/README.md) | An MCP server on Legendary Explorer Core (LEC), with 91 tools: read and edit game files, build mods, install them through ME3Tweaks Mod Manager (M3), work on the running game. |
+| [mele-mcp](tools/mele-mcp/README.md) | An MCP server on Legendary Explorer Core (LEC), with 92 tools: read and edit game files, build mods, install them through ME3Tweaks Mod Manager (M3), work on the running game. |
 | [MeleBridge](tools/mele-bridge/README.md) | An ASI, one build per game. Through its pipe, the `live_*` tools read, write and call into the running game. In LE1 it adds an in-game level editor. |
 | [lectool](tools/lectool/README.md) | A command-line program on LEC with 26 commands, for build scripts. |
 | [release-kit](tools/release-kit/README.md) | Shared release files for my mod repos ([how I release](docs/releasing.md)). |

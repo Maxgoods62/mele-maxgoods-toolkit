@@ -115,6 +115,13 @@ public static partial class FileFinder
         return file.IndexOfAny(['*', '?']) < 0 && !Path.HasExtension(file) ? file + ".pcc" : file;
     }
 
+    /// <summary>The installed AutoTOC's version (2 or 3) and file name, for strings_shown's model; File null: no AutoTOC ASI found.</summary>
+    internal static (int Version, string? File) InstalledAutoToc(MEGame game)
+    {
+        var found = DetectAutoToc(game, []);
+        return (found.Version, found.File);
+    }
+
     private static AutoToc DetectAutoToc(MEGame game, List<string> warnings)
     {
         var asiDir = MEDirectories.GetASIPath(game);
@@ -206,7 +213,7 @@ public static partial class FileFinder
     /// only the first [ME1DLCMOUNT] section, decodes UTF-16 only with its FF FE mark, and sees a UTF-8 BOM as part of line 1 (so a
     /// section header there is not one).
     /// </summary>
-    private static (int? Mount, string Problem) SectionMount(string ini)
+    internal static (int? Mount, string Problem) SectionMount(string ini)
     {
         var bytes = File.ReadAllBytes(ini);
         var text = bytes is [0xFF, 0xFE, ..] ? Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2) : Encoding.Latin1.GetString(bytes);
@@ -239,7 +246,7 @@ public static partial class FileFinder
     /// AutoTOC v3 (Common::TryReadMountPriority): the raw bytes split on \n, the first line matching " ModMount = %d" with a value of
     /// 0 or more. A UTF-16 file, or a BOM on that line, never matches.
     /// </summary>
-    private static (int? Mount, string Problem) LineMount(string ini)
+    internal static (int? Mount, string Problem) LineMount(string ini)
     {
         foreach (var line in Encoding.Latin1.GetString(File.ReadAllBytes(ini)).Split('\n'))
         {

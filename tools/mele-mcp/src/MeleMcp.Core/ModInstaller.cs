@@ -28,7 +28,7 @@ public static class ModInstaller
         LecHost.EnsureInitialized();
 
         var m3 = M3Path();
-        var moddesc = FindModDesc(game, mod, m3);
+        var moddesc = FindModDesc(game, mod, () => m3);
         var ini = ReadIni(moddesc);
         var name = ini.GetValueOrDefault("ModInfo")?.GetValueOrDefault("modname") ?? Path.GetFileName(Path.GetDirectoryName(moddesc)!);
         var modGame = ini.GetValueOrDefault("ModInfo")?.GetValueOrDefault("game");
@@ -137,21 +137,38 @@ public static class ModInstaller
     /// <summary>The mod's moddesc.ini and its custom DLC folders (sourcedirs) in M3's library.</summary>
     internal static (string ModDesc, IReadOnlyList<string> DlcFolders) Locate(MEGame game, string mod)
     {
-        var moddesc = FindModDesc(game, mod, M3Path());
+        var moddesc = FindModDesc(game, mod, M3Path);
         var sources = Split(ReadIni(moddesc).GetValueOrDefault("CUSTOMDLC")?.GetValueOrDefault("sourcedirs"));
         if (sources.Count == 0) throw new ArgumentException($"{moddesc} has no [CUSTOMDLC] sourcedirs.");
         return (moddesc, sources.Select(d => Path.Combine(Path.GetDirectoryName(moddesc)!, d)).ToList());
     }
 
+    /// <summary>
+    /// <see cref="Locate"/> with the name M3 installs each folder under: [CUSTOMDLC] destdirs, the same position as its
+    /// sourcedirs entry. With no destdirs, each folder keeps its own name.
+    /// </summary>
+    internal static (string ModDesc, IReadOnlyList<(string Source, string Name)> DlcFolders) LocateTargets(MEGame game, string mod)
+    {
+        var moddesc = FindModDesc(game, mod, M3Path);
+        var customDlc = ReadIni(moddesc).GetValueOrDefault("CUSTOMDLC");
+        var sources = Split(customDlc?.GetValueOrDefault("sourcedirs"));
+        if (sources.Count == 0) throw new ArgumentException($"{moddesc} has no [CUSTOMDLC] sourcedirs.");
+        var targets = Split(customDlc?.GetValueOrDefault("destdirs"));
+        if (targets.Count == 0) targets = sources;
+        if (sources.Count != targets.Count) throw new ArgumentException($"{moddesc}: [CUSTOMDLC] sourcedirs and destdirs differ in length.");
+        return (moddesc, sources.Select((d, i) => (Path.Combine(Path.GetDirectoryName(moddesc)!, d), targets[i])).ToList());
+    }
+
     /// <summary>A moddesc.ini, a mod folder, or a mod's folder name in M3's library (mods\&lt;game&gt;\&lt;name&gt;).</summary>
-    private static string FindModDesc(MEGame game, string mod, string m3)
+    /// <param name="m3">M3's exe, asked for only when <paramref name="mod"/> is a library name: a moddesc.ini path needs no M3.</param>
+    private static string FindModDesc(MEGame game, string mod, Func<string> m3)
     {
         var path = GamePaths.ToWindowsPath(mod);
         if (File.Exists(path) && path.EndsWith(".ini", StringComparison.OrdinalIgnoreCase)) return Path.GetFullPath(path);
         if (Directory.Exists(path) && File.Exists(Path.Combine(path, "moddesc.ini"))) return Path.GetFullPath(Path.Combine(path, "moddesc.ini"));
 
         var library = ReadIni(SettingsFile).GetValueOrDefault("ModLibrary")?.GetValueOrDefault("LibraryPath") is { Length: > 0 } set
-            ? set : Path.Combine(Path.GetDirectoryName(m3)!, "mods");
+            ? set : Path.Combine(Path.GetDirectoryName(m3())!, "mods");
         var named = Path.Combine(library, game.ToString(), mod, "moddesc.ini");
         return File.Exists(named) ? named : throw new FileNotFoundException($"No moddesc.ini at {path}, nor a mod '{mod}' in M3's library ({Path.Combine(library, game.ToString())}).");
     }

@@ -121,7 +121,8 @@ public static class ModChecker
         }
     }
 
-    private static void CollectStringRefs(Property prop, string path, List<(string, int)> refs)
+    /// <summary>Every StringRef in a property, with its path: in structs and arrays too. strings_shown reads references the same way.</summary>
+    internal static void CollectStringRefs(Property prop, string path, List<(string, int)> refs)
     {
         switch (prop)
         {

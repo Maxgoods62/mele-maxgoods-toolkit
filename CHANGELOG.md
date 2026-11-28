@@ -9,7 +9,7 @@ version is mele-mcp's (`<Version>` in `tools/mele-mcp/src/MeleMcp/MeleMcp.csproj
 
 ### Added
 
-mele-mcp, an MCP server on LegendaryExplorerCore 6.5, with 91 tools:
+mele-mcp, an MCP server on LegendaryExplorerCore 6.5, with 92 tools:
 
 - Game files: `le_status`, `le_refresh_files`, and `le_find_file`, which says which copy of a file the game loads. For
   LE1 it follows the installed AutoTOC ASI.
@@ -18,7 +18,7 @@ mele-mcp, an MCP server on LegendaryExplorerCore 6.5, with 91 tools:
 - Packages, write: `export_set`, `export_set_batch`, `export_clone`, `export_import`, `export_rename`, `level_new`.
   Every write tool backs the file up first and refuses files inside the Legendary Edition folder. Every file, a
   package too, is written beside the target, then moved over it.
-- Strings, conversations and lip sync: `tlk_get`, `tlk_set`, `conv_read`, `conv_find`, `conv_set_ids`,
+- Strings, conversations and lip sync: `tlk_get`, `tlk_set`, `strings_shown`, `conv_read`, `conv_find`, `conv_set_ids`,
   `conv_add_node`, `conv_link`, `conv_audio` (lines without a voice), `facefx_get`, `facefx_copy_lines`.
 - Kismet: `kismet_read` (a sequence in flow order, with the Kismet Logger's trace), `kismet_add`, `kismet_link`.
 - Plot and journal: `plot_map_get`, `plot_map_new`, `plot_event_set`, `quest_map_get`, `quest_set`, and `id_alloc` for
@@ -83,6 +83,18 @@ mele-mcp, an MCP server on LegendaryExplorerCore 6.5, with 91 tools:
   `LE3MeleBridge.asi` with the pipe, reflection, console, status and keep ticking, without the editor or overlay. They
   passed one test run on each game, on a Normandy save. `live_place` and `live_remove` have not run there.
   `--install` and `--uninstall` take `--game` too.
+- LE1 text: `strings_shown` says what each text code (the base game's 13, and CS and HU when asked) and both genders
+  show for a mod's strings: the file each GlobalTalkTable line loads, which folder's copy of that file name the game
+  opens, and the table that answers first. Proven in game on 2026-11-28: RA, RU and INT games each read their own
+  file, the highest mount's copy of a file name, and the male Shepard's `_M` table. The rest is read from the code of
+  the exe and of the AutoTOC and Autoload ASIs, not tested in game: the file for the other codes and for a code with no
+  file of its own (`<Pkg>_<code>`, then `_INT`, then the plain name: a missing `_RA` reads English, never `_RU`), which
+  folders' files are in the TOC and whose AutoLoad.ini runs, one folder per mount, the copy walked last inside a
+  folder, and NotForServer tables asked first. It flags text that
+  shows empty, differs from a folder of `.tsv` files, has Cyrillic or Japanese letters in a Latin-script code, or
+  differs between the male and female tables or between RA and RU (or FR and FE...); another mod's table answering an
+  id the mod defines; a folder that stops the game at boot or shares its mount; a line that loads nothing; and a table
+  file a folder holds twice or where AutoTOC never lists it. Writes nothing.
 - lectool: `coalesced` reads LE3's `Coalesced.bin` and `Default_<DLC>.bin`.
 - lectool: `cubeshrink` makes the faces of a `TextureCube` smaller, in place, as DXT1 or DXT5 with a full mip chain.
 - lectool: `texshrink` makes a `Texture2D` smaller, in place, by dropping its top mips; the mips it keeps are not
