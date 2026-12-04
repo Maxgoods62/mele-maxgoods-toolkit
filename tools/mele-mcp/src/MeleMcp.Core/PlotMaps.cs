@@ -23,7 +23,7 @@ public sealed record PlotEventEdit(string Path, ExportRow Map, int Id, IReadOnly
 /// </summary>
 public static partial class PlotMaps
 {
-    [GeneratedRegex(@"^(?<type>bool|int|float)\s+(?<id>\d+)\s*(?<op>\+?=)\s*(?<value>\S+)$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(?<type>bool|int|float)\s+(?<id>\d+)\s*(?<op>\+?=)\s*(?<value>\S+)(?:\s+\((?<fromParam>from\s+param)\))?$", RegexOptions.IgnoreCase)]
     private static partial Regex VariableElement();
 
     [GeneratedRegex(@"^consequence\s+(?<id>\d+)$", RegexOptions.IgnoreCase)]
@@ -53,39 +53,23 @@ public static partial class PlotMaps
         if (File.Exists(full)) throw new ArgumentException($"{full} already exists.");
         PackageWriter.EnsureWritable(game, full);
 
-        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-        try
+        using var pcc = MEPackageHandler.CreateMemoryEmptyPackage(full, game);
+        var maps = new[] { "ConsequenceMap", "StateTransitionMap" }.Select(name =>
         {
-            PackageWriter.Create(full, game);
-            using var pcc = MEPackageHandler.OpenMEPackage(full, forceLoadFromDisk: true);
-            var maps = new[] { "ConsequenceMap", "StateTransitionMap" }.Select(name =>
-            {
-                var map = pcc.CreateExport(name, "BioStateEventMap", indexed: false);
-                map.ObjectFlags |= UnrealFlags.EObjectFlags.Public | UnrealFlags.EObjectFlags.Standalone;
-                map.WriteBinary(BioStateEventMap.Create());
-                return map;
-            }).ToList();
-            var referencer = pcc.CreateExport("CombinedStartupReferencer", "ObjectReferencer", indexed: false);
-            referencer.WriteProperty(new ArrayProperty<ObjectProperty>(maps.Select(m => new ObjectProperty(m)), "ReferencedObjects"));
-            PackageWriter.Save(pcc, backup: false);
+            var map = pcc.CreateExport(name, "BioStateEventMap", indexed: false);
+            map.ObjectFlags |= UnrealFlags.EObjectFlags.Public | UnrealFlags.EObjectFlags.Standalone;
+            map.WriteBinary(BioStateEventMap.Create());
+            return map;
+        }).ToList();
+        var referencer = pcc.CreateExport("CombinedStartupReferencer", "ObjectReferencer", indexed: false);
+        referencer.WriteProperty(new ArrayProperty<ObjectProperty>(maps.Select(m => new ObjectProperty(m)), "ReferencedObjects"));
 
-            var name = Path.GetFileNameWithoutExtension(full);
-            return new NewPlotMapsResult(full, name, pcc.Exports.Select(ExportInspector.Row).ToList(),
-                [$"PlotManagerStateTransitionMap1={name}.StateTransitionMap", $"PlotManagerConsequenceMap1={name}.ConsequenceMap"]);
-        }
-        catch (Exception)
-        {
-            // The file did not exist (refused above), so whatever is there now is this call's: an empty package without its
-            // maps would block every rerun (this refuses an existing file, and plot_build finds no map in it).
-            try
-            {
-                File.Delete(full);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-            }
-            throw;
-        }
+        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        PackageWriter.Save(pcc, backup: false, path: full);
+
+        var name = Path.GetFileNameWithoutExtension(full);
+        return new NewPlotMapsResult(full, name, pcc.Exports.Select(ExportInspector.Row).ToList(),
+            [$"PlotManagerStateTransitionMap1={name}.StateTransitionMap", $"PlotManagerConsequenceMap1={name}.ConsequenceMap"]);
     }
 
     /// <summary>
@@ -133,33 +117,59 @@ public static partial class PlotMaps
             return new BioStateEventElementConsequence { Type = BioStateEventElementType.Consequence, Consequence = int.Parse(c.Groups["id"].Value, inv) };
         }
         var m = VariableElement().Match(t);
-        if (!m.Success) throw new ArgumentException($"Cannot read element '{text}'. Use: bool <id> = true|false, int <id> = <n>, int <id> += <n>, float <id> = <x>, consequence <id>.");
+        if (!m.Success) throw new ArgumentException($"Cannot read element '{text}'. Use: bool <id> = true|false|param, int <id> = <n>|param, int <id> += <n>|param, float <id> = <x>|param, consequence <id>.");
 
         var target = int.Parse(m.Groups["id"].Value, inv);
         var increment = m.Groups["op"].Value == "+=";
         var value = m.Groups["value"].Value;
+        var isParamWord = value.Equals("param", StringComparison.OrdinalIgnoreCase);
+        var useParam = isParamWord || m.Groups["fromParam"].Success;
         switch (m.Groups["type"].Value.ToLowerInvariant())
         {
             case "bool":
                 if (increment) throw new ArgumentException($"'{text}': a bool is set with =, not +=.");
-                return new BioStateEventElementBool { Type = BioStateEventElementType.Bool, GlobalBool = target, NewState = bool.Parse(value) };
+                return new BioStateEventElementBool
+                {
+                    Type = BioStateEventElementType.Bool,
+                    GlobalBool = target,
+                    NewState = !isParamWord && bool.Parse(value),
+                    UseParam = useParam,
+                };
             case "int":
-                return new BioStateEventElementInt { Type = BioStateEventElementType.Int, InstanceVersion = IncrementVersion, GlobalInt = target, NewValue = int.Parse(value, inv), Increment = increment };
+                return new BioStateEventElementInt
+                {
+                    Type = BioStateEventElementType.Int,
+                    InstanceVersion = IncrementVersion,
+                    GlobalInt = target,
+                    NewValue = isParamWord ? 0 : int.Parse(value, inv),
+                    Increment = increment,
+                    UseParam = useParam,
+                };
             default:
-                return new BioStateEventElementFloat { Type = BioStateEventElementType.Float, InstanceVersion = IncrementVersion, GlobalFloat = target, NewValue = NumberText.Float(value), Increment = increment };
+                return new BioStateEventElementFloat
+                {
+                    Type = BioStateEventElementType.Float,
+                    InstanceVersion = IncrementVersion,
+                    GlobalFloat = target,
+                    NewValue = isParamWord ? 0f : NumberText.Float(value),
+                    Increment = increment,
+                    UseParam = useParam,
+                };
         }
     }
 
-    public static PlotMapEvents Get(MEGame game, string fileOrPath, string export, int? id, int? fromId, int? toId, int? touches, int limit)
+    public static PlotMapEvents Get(MEGame game, string fileOrPath, string export, int? id, int? fromId, int? toId, int? touches, int limit, IReadOnlyList<int>? ids = null)
     {
-        using var pcc = PackageInspector.Open(game, fileOrPath);
+        using var pcc = PackageInspector.OpenPartial(game, fileOrPath,
+            e => e.ClassName is "BioStateEventMap" or "BioConsequenceMap" or "BioOutcomeMap");
         var map = ExportInspector.Resolve(pcc, export);
-        if (map.ClassName == "BioOutcomeMap" && !game.IsGame1()) return Outcomes(map, id, fromId, toId, touches, limit);
+        var idSet = TalkFiles.BuildIdSet(id, ids);
+        if (map.ClassName == "BioOutcomeMap" && !game.IsGame1()) return Outcomes(map, idSet, fromId, toId, touches, limit);
         if (map.ClassName is not ("BioStateEventMap" or "BioConsequenceMap")) throw new ArgumentException($"#{map.UIndex} is a {map.ClassName}, not a BioStateEventMap.");
 
         var events = ObjectBinary.From<BioStateEventMap>(map).StateEvents;
         var matches = events
-            .Where(e => (id is null || e.ID == id) && (fromId is null || e.ID >= fromId) && (toId is null || e.ID <= toId)
+            .Where(e => (idSet is null || idSet.Contains(e.ID)) && (fromId is null || e.ID >= fromId) && (toId is null || e.ID <= toId)
                         && (touches is null || e.Elements.Any(x => Target(x) == touches)))
             .ToList();
         return new PlotMapEvents(ExportInspector.Row(map), events.Count,
@@ -171,7 +181,7 @@ public static partial class PlotMaps
     /// BioOutcomeMap is no state event map: its SDK class is a native int-to-int map (OutcomeMapping), stored as a count and key, value
     /// pairs. Every LE3 file has it empty, LE2's only full one is the base game's (57 pairs). What the game does with it is unverified.
     /// </summary>
-    private static PlotMapEvents Outcomes(ExportEntry map, int? id, int? fromId, int? toId, int? touches, int limit)
+    private static PlotMapEvents Outcomes(ExportEntry map, HashSet<int>? idSet, int? fromId, int? toId, int? touches, int limit)
     {
         var data = map.GetBinaryData();
         var count = data.Length >= 4 ? BitConverter.ToInt32(data, 0) : -1;
@@ -179,7 +189,7 @@ public static partial class PlotMaps
 
         var pairs = Enumerable.Range(0, count).Select(i => (Key: BitConverter.ToInt32(data, 4 + 8 * i), Value: BitConverter.ToInt32(data, 8 + 8 * i))).ToList();
         var matches = pairs
-            .Where(p => (id is null || p.Key == id) && (fromId is null || p.Key >= fromId) && (toId is null || p.Key <= toId)
+            .Where(p => (idSet is null || idSet.Contains(p.Key)) && (fromId is null || p.Key >= fromId) && (toId is null || p.Key <= toId)
                         && (touches is null || p.Value == touches))
             .ToList();
         return new PlotMapEvents(ExportInspector.Row(map), pairs.Count,

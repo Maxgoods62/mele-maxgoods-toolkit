@@ -17,7 +17,7 @@ public static class ExportInspector
 {
     public static ExportSearchResult Search(MEGame game, string fileOrPath, string? className, string? nameContains, int limit)
     {
-        using var pcc = PackageInspector.Open(game, fileOrPath);
+        using var pcc = PackageInspector.OpenPartial(game, fileOrPath, _ => false);
 
         var matches = pcc.Exports
             .Where(e => className is null || e.ClassName.Equals(className, StringComparison.OrdinalIgnoreCase))
@@ -30,8 +30,10 @@ public static class ExportInspector
     /// <summary>Properties of one export as an indented text tree; object references are resolved to class and path.</summary>
     public static string GetProperties(MEGame game, string fileOrPath, string export)
     {
-        using var pcc = PackageInspector.Open(game, fileOrPath);
+        using var pcc = PackageInspector.OpenLazy(game, fileOrPath);
         var exp = Resolve(pcc, export);
+        PackageInspector.LoadTypeSchema(pcc);
+        if (!exp.IsScriptExport()) pcc.LoadExport(exp);
 
         var sb = new StringBuilder();
         sb.Append('#').Append(exp.UIndex).Append(' ').Append(exp.ClassName).Append(' ').AppendLine(exp.InstancedFullPath);

@@ -37,25 +37,68 @@ public static class ModChecker
         var files = folders.SelectMany(f => Directory.EnumerateFiles(f, "*.pcc", SearchOption.AllDirectories)).Order(StringComparer.OrdinalIgnoreCase).ToList();
         var findings = new List<ModFinding>();
         var notes = new List<string>();
-        var strings = Run("strings")
-            ? languages.ToDictionary(l => l, l => GlobalStrings.Load(game, l, folders), StringComparer.OrdinalIgnoreCase)
-            : [];
+        var runRefs = Run("refs");
+        var runStreaming = Run("streaming");
+        var runStartPoints = Run("startpoints");
+        var runStrings = Run("strings");
+        var runFaceFx = Run("facefx");
+        var runIds = Run("ids");
+
+        var strings = new Dictionary<string, Dictionary<int, string>>(StringComparer.OrdinalIgnoreCase);
+        if (runStrings && languages.Count > 0)
+        {
+            var langList = languages.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var loadedStrings = new Dictionary<int, string>[langList.Count];
+            if (langList.Count == 1)
+            {
+                loadedStrings[0] = GlobalStrings.Load(game, langList[0], folders);
+            }
+            else
+            {
+                Parallel.For(0, langList.Count, i => loadedStrings[i] = GlobalStrings.Load(game, langList[i], folders));
+            }
+            for (var i = 0; i < langList.Count; i++) strings[langList[i]] = loadedStrings[i];
+        }
         // Lines the mod wrote itself: vanilla nodes kept from a template bring their own lip sync, or had none in vanilla either.
         var ownStrings = new Dictionary<int, string>();
-        if (Run("facefx")) foreach (var folder in folders) foreach (var l in languages) GlobalStrings.ReadDlc(folder, l, ownStrings);
+        if (runFaceFx) foreach (var folder in folders) foreach (var l in languages) GlobalStrings.ReadDlc(folder, l, ownStrings);
 
-        foreach (var path in files)
+        if (runRefs || runStreaming || runStartPoints || runStrings || runFaceFx)
         {
-            using var pcc = MEPackageHandler.OpenMEPackage(path, forceLoadFromDisk: true);
-            var file = Path.GetFileName(path);
-            var local = LocalStrings(pcc);
-            if (Run("refs")) References(pcc, file, findings);
-            if (Run("streaming")) Streaming(pcc, file, findings);
-            if (Run("startpoints")) StartPoints(pcc, file, findings);
-            if (Run("strings")) Strings(pcc, file, strings, local, findings);
-            if (Run("facefx")) FaceFx(pcc, file, ownStrings, findings);
+            bool NeedExport(ExportEntry e) =>
+                e.IsScriptExport()
+                || (runStreaming && e.ClassName == "BioTriggerStream")
+                || (runStartPoints && e.ClassName == "BioStartPoint")
+                || (runFaceFx && e.ClassName is "BioConversation" or "FaceFXAnimSet")
+                || (runStrings && (e.ClassName == "BioTlkFile" || StringsShown.CanHoldStringRefs(e.ClassName)));
+
+            List<ModFinding> CheckOne(string path)
+            {
+                var fileFindings = new List<ModFinding>();
+                using var pcc = runRefs
+                    ? MEPackageHandler.OpenMEPackage(path, forceLoadFromDisk: true)
+                    : MEPackageHandler.UnsafePartialLoad(path, NeedExport);
+                var file = Path.GetFileName(path);
+                if (runRefs) References(pcc, file, fileFindings);
+                if (runStreaming) Streaming(pcc, file, fileFindings);
+                if (runStartPoints) StartPoints(pcc, file, fileFindings);
+                if (runStrings) Strings(pcc, file, strings, LocalStrings(pcc), fileFindings);
+                if (runFaceFx) FaceFx(pcc, file, ownStrings, fileFindings);
+                return fileFindings;
+            }
+
+            if (files.Count <= 1)
+            {
+                foreach (var path in files) findings.AddRange(CheckOne(path));
+            }
+            else
+            {
+                var perFile = new List<ModFinding>[files.Count];
+                Parallel.For(0, files.Count, i => perFile[i] = CheckOne(files[i]));
+                foreach (var list in perFile) findings.AddRange(list);
+            }
         }
-        if (Run("ids")) Ids(game, folders, findings, notes);
+        if (runIds) Ids(game, folders, findings, notes);
 
         var ordered = findings.OrderBy(f => f.Severity switch { "error" => 0, "warning" => 1, _ => 2 }).ThenBy(f => f.File).ToList();
         return new ModCheckResult(moddesc, files.Count, checks.ToList(), findings.Count(f => f.Severity == "error"),
@@ -107,7 +150,7 @@ public static class ModChecker
     /// <summary>Every string reference in the package must have text in each language: global strings (installed plus this mod's) or the package's own TLK.</summary>
     private static void Strings(IMEPackage pcc, string file, Dictionary<string, Dictionary<int, string>> strings, HashSet<int> local, List<ModFinding> findings)
     {
-        foreach (var exp in pcc.Exports.Where(e => e.ClassName != "BioTlkFile" && e.ClassName != "Package"))
+        foreach (var exp in pcc.Exports.Where(e => StringsShown.CanHoldStringRefs(e.ClassName)))
         {
             var refs = new List<(string Path, int Id)>();
             foreach (var prop in exp.GetProperties()) CollectStringRefs(prop, ExportInspector.Label(prop), refs);
@@ -187,9 +230,10 @@ public static class ModChecker
     {
         var own = folders.Select(f => Path.GetFileName(f.TrimEnd('\\', '/'))).ToList();
         bool IsOwn(string source) => IsOwnSource(source, own);
+        var byKind = IdAllocator.CollectMany(game, IdKinds, folders, [], notes);
         foreach (var kind in IdKinds)
         {
-            var sources = IdAllocator.Collect(game, kind, folders, [], notes);
+            var sources = byKind[kind];
             var ours = sources.Where(s => IsOwn(s.Name)).SelectMany(s => s.Ids).ToHashSet();
             var others = sources.Where(s => !IsOwn(s.Name)).ToList();
             // One finding per group of ids shared with the same sources.

@@ -49,10 +49,13 @@ public static class LecHost
             }
 
             // Console hosts have no SynchronizationContext, so the default scheduler stands in for LEX's UI scheduler.
+            // Lazy-load per-game ObjectDB JSONs on first use (GameObjectInfo.LoadData is thread-safe): tools that read
+            // metadata/strings or touch only one game avoid paying ~350 ms to deserialize all three games' class tables.
             LegendaryExplorerCoreLib.InitLib(TaskScheduler.Default,
                 // LEC's Save reports a failure here and returns as if it had saved: this callback throws.
                 packageSavingFailed: PackageWriter.SaveFailed,
-                objectDBsToLoad: [MEGame.LE1, MEGame.LE2, MEGame.LE3]);
+                objectDBsToLoad: [MEGame.LE1, MEGame.LE2, MEGame.LE3],
+                usePropertyDBLazyLoad: true);
 
             status = new LecStatus(
                 LecVersion: typeof(LegendaryExplorerCoreLib).Assembly.GetName().Version?.ToString() ?? "unknown",

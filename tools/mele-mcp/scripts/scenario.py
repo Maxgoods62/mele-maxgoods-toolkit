@@ -2823,6 +2823,24 @@ def selftest():
         stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
         return stack
 
+    @contextlib.contextmanager
+    def virtual_clock():
+        """Advances a virtual clock on sleep() instead of blocking wall time, keeping every timeout/deadline branch live."""
+        now = [time.time()]
+        real_time, real_sleep = time.time, time.sleep
+
+        def fake_time():
+            return now[0]
+
+        def fake_sleep(seconds):
+            now[0] += max(0.0, float(seconds))
+
+        time.time, time.sleep = fake_time, fake_sleep
+        try:
+            yield
+        finally:
+            time.time, time.sleep = real_time, real_sleep
+
     # expect and equality
     ok(check_expect("True", True)[0] and check_expect("hench_EXTRA", "Hench_Extra")[0], "plot text and case")
     ok(check_expect(1.00001, 1)[0] and not check_expect(1.01, 1)[0], "float tolerance")
@@ -2993,7 +3011,7 @@ def selftest():
     ok(any("map is" in w for w in load_problems(dict(status, map="X", pawn=None), "BIOA_ICE00", True)), "wrong map")
     ok(any("loading movie" in w for w in load_problems(dict(status, loadingMovie={"playing": True}), None, True)), "movie")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with virtual_clock(), tempfile.TemporaryDirectory() as tmp:
         # logs: problems, getall answers left out, normalising, Kismet order, the abort scan
         dl, kl = os.path.join(tmp, "DebugLogger.log"), os.path.join(tmp, "KismetLogger.log")
         with open(dl, "w") as f:

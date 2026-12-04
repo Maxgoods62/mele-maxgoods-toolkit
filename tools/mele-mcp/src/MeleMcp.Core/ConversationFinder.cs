@@ -49,12 +49,16 @@ public static partial class ConversationFinder
         {
             try
             {
-                using var names = MEPackageHandler.UnsafePartialLoad(kv.Value, _ => false);
-                if (!names.Names.Contains("BioConversation")) return;
-                using var pcc = MEPackageHandler.UnsafePartialLoad(kv.Value, e => e.ClassName is "BioConversation" or "BioTlkFile");
-                foreach (var conv in pcc.Exports.Where(e => e.ClassName == "BioConversation"))
+                using var fs = new FileStream(kv.Value, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                using var pcc = MEPackageHandler.UnsafeLazyLoadFromStream(fs, kv.Value);
+                if (!pcc.Names.Contains("BioConversation")) return;
+                var convs = pcc.Exports.Where(e => e.ClassName == "BioConversation"
+                    && (string.IsNullOrEmpty(conversation) || e.ObjectName.Instanced.Contains(conversation, StringComparison.OrdinalIgnoreCase))).ToList();
+                if (convs.Count == 0) return;
+                foreach (var tlk in pcc.Exports.Where(e => e.ClassName == "BioTlkFile")) pcc.LoadExport(tlk);
+                foreach (var conv in convs)
                 {
-                    if (!string.IsNullOrEmpty(conversation) && !conv.ObjectName.Instanced.Contains(conversation, StringComparison.OrdinalIgnoreCase)) continue;
+                    pcc.LoadExport(conv);
                     Interlocked.Increment(ref conversations);
                     foreach (var line in Lines(game, kv.Key, pcc, conv, lang, global))
                     {

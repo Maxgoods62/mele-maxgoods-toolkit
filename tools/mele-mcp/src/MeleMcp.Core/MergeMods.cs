@@ -413,48 +413,65 @@ public static partial class MergeMods
         }
     }
 
-    /// <summary>Works on a copy, as M3 will on the installed file: script_compile refuses the game's own files, and the changes pile up in memory in manifest order.</summary>
+    private sealed class CheckScriptContext(IMEPackage pcc) : IDisposable
+    {
+        private PackageCache? cache;
+        private UnrealScriptOptionsPackage? usop;
+        private FileLib? lib;
+
+        public (FileLib Lib, UnrealScriptOptionsPackage Usop) GetLib()
+        {
+            if (lib is not null) return (lib, usop!);
+            cache = new PackageCache();
+            usop = new UnrealScriptOptionsPackage { Cache = cache };
+            lib = new FileLib(pcc);
+            if (!lib.Initialize(usop))
+            {
+                throw new InvalidOperationException("Script symbols failed to load: " + string.Join("; ", lib.InitializationLog.Content.Take(5)));
+            }
+            return (lib, usop);
+        }
+
+        public void Dispose()
+        {
+            lib?.Dispose();
+            cache?.Dispose();
+        }
+    }
+
+    /// <summary>Works on an in-memory copy, as M3 will on the installed file: never saves, and the changes pile up in memory in manifest order.</summary>
     private static List<MergeCheck> CheckAll(MEGame game, Plan plan)
     {
         var checks = new List<MergeCheck>();
         // The copy this install loads, through the one fresh-checked list every tool reads: a forced rescan here would change what
         // the other tools resolve after a merge build.
         var loaded = GamePaths.LoadedFiles(game);
-        var scratch = Path.Combine(Path.GetTempPath(), $"mele-mcp-merge-{Guid.NewGuid():N}");
-        try
+        foreach (var file in plan.Manifest["files"]!.AsArray().Select(f => f!.AsObject()))
         {
-            foreach (var file in plan.Manifest["files"]!.AsArray().Select(f => f!.AsObject()))
+            var name = file["filename"]!.GetValue<string>();
+            if (!Allowed(game, name))
             {
-                var name = file["filename"]!.GetValue<string>();
-                if (!Allowed(game, name))
+                checks.Add(new MergeCheck(name, "", "file", "", [new ScriptMessage($"M3 refuses {name} as a merge target. {game}: {string.Join(", ", Targets(game))}, and their localized copies.", null, null)]));
+            }
+            else if (!loaded.TryGetValue(name, out var installed))
+            {
+                checks.Add(new MergeCheck(name, "", "file", "", [new ScriptMessage($"{game} has no file {name}: M3 skips a merge target it cannot find, with only a log line.", null, null)]));
+            }
+            else
+            {
+                // Open in memory without copying a 35+ MB core package to %TEMP%; nothing is ever saved to disk here.
+                using var stream = MEPackageHandler.ReadAllFileBytesIntoMemoryStream(installed);
+                using (var pcc = MEPackageHandler.OpenMEPackageFromStream(stream, installed))
+                using (var scriptCtx = new CheckScriptContext(pcc))
                 {
-                    checks.Add(new MergeCheck(name, "", "file", "", [new ScriptMessage($"M3 refuses {name} as a merge target. {game}: {string.Join(", ", Targets(game))}, and their localized copies.", null, null)]));
+                    checks.AddRange(file["changes"]!.AsArray().Select(c => CheckChange(pcc, name, c!.AsObject(), plan, scriptCtx)).ToList());
                 }
-                else if (!loaded.TryGetValue(name, out var installed))
+                if (file["applytoalllocalizations"]?.GetValue<bool>() == true) plan.Notes.Add($"{name}: only this copy was checked, M3 applies the changes to every localized copy.");
+                if (!installed.StartsWith(MEDirectories.GetCookedPath(game), StringComparison.OrdinalIgnoreCase))
                 {
-                    checks.Add(new MergeCheck(name, "", "file", "", [new ScriptMessage($"{game} has no file {name}: M3 skips a merge target it cannot find, with only a log line.", null, null)]));
-                }
-                else
-                {
-                    Directory.CreateDirectory(scratch);
-                    var copy = Path.Combine(scratch, Path.GetFileName(installed));
-                    File.Copy(installed, copy, overwrite: true);
-                    using (var pcc = MEPackageHandler.OpenMEPackage(copy, forceLoadFromDisk: true))
-                    {
-                        checks.AddRange(file["changes"]!.AsArray().Select(c => CheckChange(pcc, name, c!.AsObject(), plan)).ToList());
-                    }
-                    File.Delete(copy);
-                    if (file["applytoalllocalizations"]?.GetValue<bool>() == true) plan.Notes.Add($"{name}: only this copy was checked, M3 applies the changes to every localized copy.");
-                    if (!installed.StartsWith(MEDirectories.GetCookedPath(game), StringComparison.OrdinalIgnoreCase))
-                    {
-                        plan.Notes.Add($"{name}: checked against {installed}, the copy this install loads; M3 merges into that copy too.");
-                    }
+                    plan.Notes.Add($"{name}: checked against {installed}, the copy this install loads; M3 merges into that copy too.");
                 }
             }
-        }
-        finally
-        {
-            if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
         }
         return checks;
     }
@@ -469,7 +486,7 @@ public static partial class MergeMods
                && name.EndsWith(".pcc", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static MergeCheck CheckChange(IMEPackage pcc, string file, JsonObject change, Plan plan)
+    private static MergeCheck CheckChange(IMEPackage pcc, string file, JsonObject change, Plan plan, CheckScriptContext scriptCtx)
     {
         var entry = change["entryname"]!.GetValue<string>();
         var kind = Kinds.First(change.ContainsKey);
@@ -506,12 +523,12 @@ public static partial class MergeMods
         {
             case ScriptUpdate:
                 if (target!.ClassName != "Function") return Fail($"{entry} is a {target.ClassName}: a scriptupdate replaces a Function. A State or class member goes through its Class (addtoclassorreplace).");
-                return CheckScripts(file, entry, kind, target, [change[ScriptUpdate]!["scriptfilename"]!.GetValue<string>()], plan);
+                return CheckScripts(file, entry, kind, target, [change[ScriptUpdate]!["scriptfilename"]!.GetValue<string>()], plan, scriptCtx);
             case AddToClass:
                 if (target!.ClassName != "Class") return Fail($"{entry} is a {target.ClassName}: addtoclassorreplace takes a Class.");
-                return CheckScripts(file, entry, kind, target, change[AddToClass]!["scriptfilenames"]!.AsArray().Select(s => s!.GetValue<string>()).ToList(), plan);
+                return CheckScripts(file, entry, kind, target, change[AddToClass]!["scriptfilenames"]!.AsArray().Select(s => s!.GetValue<string>()).ToList(), plan, scriptCtx);
             case PropertyUpdates:
-                return CheckProperties(file, entry, target!, change[PropertyUpdates]!.AsArray().Select(p => p!.AsObject()).ToList(), plan);
+                return CheckProperties(file, entry, target!, change[PropertyUpdates]!.AsArray().Select(p => p!.AsObject()).ToList(), plan, scriptCtx);
             case AssetUpdate:
                 return CheckAsset(file, entry, change[AssetUpdate]!.AsObject(), plan);
             default:
@@ -519,10 +536,11 @@ public static partial class MergeMods
         }
     }
 
-    private static MergeCheck CheckScripts(string file, string entry, string kind, ExportEntry target, IReadOnlyList<string> scripts, Plan plan)
+    private static MergeCheck CheckScripts(string file, string entry, string kind, ExportEntry target, IReadOnlyList<string> scripts, Plan plan, CheckScriptContext scriptCtx)
     {
         var errors = new List<ScriptMessage>();
         var details = new List<string>();
+        var (lib, usop) = scriptCtx.GetLib();
         foreach (var script in scripts)
         {
             var text = Encoding.UTF8.GetString(plan.Sources[script]);
@@ -532,7 +550,7 @@ public static partial class MergeMods
                 continue;
             }
             var before = target.DataSize;
-            var run = ScriptCompile.CompileInto(target, text);
+            var run = ScriptCompile.CompileInto(target, text, lib, usop);
             errors.AddRange(run.Errors);
             plan.Notes.AddRange(run.Warnings.Where(w => !w.Contains("is a core file", StringComparison.Ordinal)));
             details.Add(run.Compiled ? $"{script}: compiled as {run.How}, {before} -> {target.DataSize} bytes" : $"{script}: does not compile");
@@ -550,7 +568,7 @@ public static partial class MergeMods
             : new MergeCheck(file, entry, AssetUpdate, "", [new ScriptMessage($"{asset} has no export {inner}.", null, null)]);
     }
 
-    private static MergeCheck CheckProperties(string file, string entry, ExportEntry target, List<JsonObject> updates, Plan plan)
+    private static MergeCheck CheckProperties(string file, string entry, ExportEntry target, List<JsonObject> updates, Plan plan, CheckScriptContext scriptCtx)
     {
         var errors = new List<ScriptMessage>();
         var details = new List<string>();
@@ -559,7 +577,7 @@ public static partial class MergeMods
             var name = update["propertyname"]!.GetValue<string>();
             try
             {
-                details.Add(CheckProperty(target, update, name, plan));
+                details.Add(CheckProperty(target, update, name, plan, scriptCtx));
             }
             catch (Exception e) when (e is ArgumentException or FormatException or OverflowException)
             {
@@ -570,7 +588,7 @@ public static partial class MergeMods
     }
 
     /// <summary>What M3's PropertyUpdate1.ApplyUpdate would throw on at install, and a type or name the game would not read: M3 writes those without a word.</summary>
-    private static string CheckProperty(ExportEntry target, JsonObject update, string name, Plan plan)
+    private static string CheckProperty(ExportEntry target, JsonObject update, string name, Plan plan, CheckScriptContext scriptCtx)
     {
         var parts = name.Split('.');
         var props = target.GetProperties();
@@ -606,7 +624,7 @@ public static partial class MergeMods
                 update.Remove("propertyvalue");
                 update["propertyasset"] = file;
             }
-            CheckArray(target, name, text);
+            CheckArray(target, name, text, scriptCtx);
         }
         else
         {
@@ -663,12 +681,9 @@ public static partial class MergeMods
         }
     }
 
-    private static void CheckArray(ExportEntry target, string name, string literal)
+    private static void CheckArray(ExportEntry target, string name, string literal, CheckScriptContext scriptCtx)
     {
-        using var cache = new PackageCache();
-        var usop = new UnrealScriptOptionsPackage { Cache = cache };
-        using var lib = new FileLib(target.FileRef);
-        if (!lib.Initialize(usop)) throw new InvalidOperationException("Script symbols failed to load: " + string.Join("; ", lib.InitializationLog.Content.Take(5)));
+        var (lib, usop) = scriptCtx.GetLib();
         var log = new MessageLog();
         var compiled = UnrealScriptCompiler.CompileProperty(name, literal, target, lib, log, usop);
         if (compiled is null || log.HasErrors) throw new ArgumentException($"the array literal does not compile: {string.Join("; ", log.AllErrors.Select(e => e.Message))}");

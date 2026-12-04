@@ -19,10 +19,12 @@ public static class QuestTools
         [Description("Package with the map, e.g. BIOC_Materials.pcc, Startup_INT.pcc (LE2), SFXGameInfoSP_SF.pcc (LE3). File name or full path.")] string package,
         [Description("BioQuestMap export, e.g. QuestMap or PlotManagerAuto.QuestMap; LE2/LE3 also DataCodexMap.")] string export = "QuestMap",
         [Description("One quest id; for a codex map, one section or page id.")] int? questId = null,
+        [Description("Multiple quest ids (or section/page ids for a codex map) to look up in one call.")] int[]? questIds = null,
         [Description("Only task evaluations run by this plot variable id, and their quests. Not used for a codex map.")] int? touches = null,
         [Description("Language for the text: INT, FR, DE... LE2/LE3 also take FRA, DEU, ESN, ITA, JPN, POL, RUS.")] string language = "FR",
+        [Description("Resolve strrefs to text (default true; false skips loading Startup_<LANG>.pcc / .tlk files when only ids and structure are needed).")] bool resolveStrings = true,
         [Description("Maximum quests returned; for a codex map, maximum sections and maximum pages.")] int limit = 20)
-        => ToolErrors.Run(() => QuestMaps.Get(PackageTools.ParseGame(game), package, export, questId, touches, language, limit));
+        => ToolErrors.Run(() => QuestMaps.Get(PackageTools.ParseGame(game), package, export, questId, touches, language, limit, questIds, resolveStrings));
 
     [McpServerTool(Name = "quest_set", Destructive = true),
      Description("Adds, replaces or removes one LE1 journal quest in a BioQuestMap, with all its task evaluations, using the base game's "

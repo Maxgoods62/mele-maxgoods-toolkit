@@ -19,11 +19,12 @@ public static class PlotTools
         [Description("Package with the map, e.g. BIOC_Materials.pcc, Startup_INT.pcc (LE2), SFXGameInfoSP_SF.pcc (LE3). File name or full path.")] string package,
         [Description("Map export, e.g. StateTransitionMap or PlotManagerAuto.StateTransitionMap.")] string export = "StateTransitionMap",
         [Description("One event id.")] int? id = null,
+        [Description("Multiple event ids to look up in one call.")] int[]? ids = null,
         [Description("Lowest id to list.")] int? fromId = null,
         [Description("Highest id to list.")] int? toId = null,
         [Description("Only events that write this plot variable or consequence id.")] int? touches = null,
         [Description("Maximum events returned (Matches still counts all).")] int limit = 50)
-        => ToolErrors.Run(() => PlotMaps.Get(PackageTools.ParseGame(game), package, export, id, fromId, toId, touches, limit));
+        => ToolErrors.Run(() => PlotMaps.Get(PackageTools.ParseGame(game), package, export, id, fromId, toId, touches, limit, ids));
 
     [McpServerTool(Name = "plot_map_new", Destructive = true),
      Description("Creates an LE1 DLC plot package (e.g. PlotManagerAutoDLC_<ModName>.pcc in the mod's CookedPCConsole) with empty "

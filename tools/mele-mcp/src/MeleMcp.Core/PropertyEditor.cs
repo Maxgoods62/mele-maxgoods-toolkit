@@ -11,7 +11,7 @@ public sealed record PropertyChange(string Export, string PropertyPath, string V
 /// <param name="Note">What the tool did to the value given, or could not check; null when it stored it as given.</param>
 public sealed record AppliedChange(int UIndex, string Export, string PropertyPath, string OldValue, string NewValue, string? Note = null);
 
-public sealed record PropertyEdits(string Path, IReadOnlyList<AppliedChange> Changes, string BackupPath);
+public sealed record PropertyEdits(string Path, IReadOnlyList<AppliedChange> Changes, string? BackupPath);
 
 public static partial class PropertyEditor
 {
@@ -22,29 +22,59 @@ public static partial class PropertyEditor
     /// Sets leaf properties addressed by paths such as <c>VectorParameterValues[11].ParameterValue.G</c>, then saves once.
     /// All changes are validated before anything is written: one bad path leaves the file untouched.
     /// </summary>
-    public static PropertyEdits SetProperties(MEGame game, string fileOrPath, IReadOnlyList<PropertyChange> changes)
+    public static PropertyEdits SetProperties(MEGame game, string fileOrPath, IReadOnlyList<PropertyChange> changes, bool backup = true)
     {
         if (changes.Count == 0) throw new ArgumentException("No changes given.");
 
-        var (applied, backup) = PackageWriter.Edit(game, fileOrPath, pcc =>
+        var (applied, backupPath) = PackageWriter.Edit(game, fileOrPath, backup, pcc =>
+            (Results: ApplyIn(pcc, changes), FilePath: pcc.FilePath));
+
+        return new PropertyEdits(applied.FilePath, applied.Results, backupPath);
+    }
+
+    /// <summary>
+    /// Applies leaf property changes inside an open package. When <paramref name="aliases"/> is given, <c>Export</c>
+    /// resolves an alias name (not starting with <c>#</c>) to its UIndex and an <c>ObjectProperty</c> value starting
+    /// with <c>@</c> resolves <c>@&lt;alias&gt;</c> to <c>#&lt;uIndex&gt;</c>. All paths and values are validated before
+    /// writing any touched export's properties back.
+    /// </summary>
+    internal static List<AppliedChange> ApplyIn(IMEPackage pcc, IReadOnlyList<PropertyChange> changes, IReadOnlyDictionary<string, int>? aliases = null)
+    {
+        var touched = new Dictionary<ExportEntry, PropertyCollection>();
+        var results = new List<AppliedChange>(changes.Count);
+        foreach (var change in changes)
         {
-            var touched = new Dictionary<ExportEntry, PropertyCollection>();
-            var results = new List<AppliedChange>();
-            foreach (var change in changes)
-            {
-                var exp = ExportInspector.Resolve(pcc, change.Export);
-                if (!touched.TryGetValue(exp, out var props)) touched[exp] = props = exp.GetProperties();
+            var exp = ResolveExport(pcc, change.Export, aliases);
+            if (!touched.TryGetValue(exp, out var props)) touched[exp] = props = exp.GetProperties();
 
-                var leaf = Navigate(pcc, exp, props, change.PropertyPath);
-                var oldValue = ExportInspector.FormatScalar(pcc, leaf);
-                var note = Assign(pcc, leaf, change.Value);
-                results.Add(new AppliedChange(exp.UIndex, exp.InstancedFullPath, change.PropertyPath, oldValue, ExportInspector.FormatScalar(pcc, leaf), note));
-            }
-            foreach (var (exp, props) in touched) exp.WriteProperties(props);
-            return (results, pcc.FilePath);
-        });
+            var leaf = Navigate(pcc, exp, props, change.PropertyPath);
+            var oldValue = ExportInspector.FormatScalar(pcc, leaf);
+            var rawValue = ResolveValue(leaf, change.Value, aliases);
+            var note = Assign(pcc, leaf, rawValue);
+            results.Add(new AppliedChange(exp.UIndex, exp.InstancedFullPath, change.PropertyPath, oldValue, ExportInspector.FormatScalar(pcc, leaf), note));
+        }
+        foreach (var (exp, props) in touched) exp.WriteProperties(props);
+        return results;
+    }
 
-        return new PropertyEdits(applied.FilePath, applied.results, backup);
+    internal static ExportEntry ResolveExport(IMEPackage pcc, string spec, IReadOnlyDictionary<string, int>? aliases)
+    {
+        if (aliases is not null && !spec.StartsWith('#') && aliases.TryGetValue(spec, out var uIndex))
+        {
+            return pcc.GetUExport(uIndex);
+        }
+        return ExportInspector.Resolve(pcc, spec);
+    }
+
+    private static string ResolveValue(Property leaf, string value, IReadOnlyDictionary<string, int>? aliases)
+    {
+        if (aliases is null || leaf is not ObjectProperty || !value.StartsWith('@')) return value;
+        var alias = value[1..];
+        if (!aliases.TryGetValue(alias, out var uIndex))
+        {
+            throw new ArgumentException($"Unknown alias '{value}'.");
+        }
+        return $"#{uIndex}";
     }
 
     private static Property Navigate(IMEPackage pcc, ExportEntry exp, PropertyCollection props, string propertyPath)

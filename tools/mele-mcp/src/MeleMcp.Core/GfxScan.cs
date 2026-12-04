@@ -69,7 +69,7 @@ public static class GfxScan
                 : Inspect(loose, game, mode, source, sprite, frame, format, offset, maxChars);
         }
 
-        using var pcc = PackageInspector.Open(game, package);
+        using var pcc = PackageInspector.OpenPartial(game, package, e => e.ClassName == MovieClass);
         var exports = pcc.Exports.Where(e => e.ClassName == MovieClass).ToList();
         if (mode == "movies")
         {

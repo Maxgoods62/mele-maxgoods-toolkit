@@ -27,40 +27,54 @@ public static class ExportPorter
 
         var ((ported, newExports, newImports, added, report, targetPath), backup) = PackageWriter.Edit(game, targetPackage, pcc =>
         {
-            if (source.FilePath.Equals(pcc.FilePath, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new ArgumentException("Source and target are the same file; use export_clone.");
-            }
-
-            var parent = ResolveParent(pcc, sourceExport, targetParent);
-            if (pcc.FindEntry(Combine(parent, sourceExport.ObjectName.Instanced)) is { } existing)
-            {
-                throw new ArgumentException($"Target already has {existing.InstancedFullPath} (#{existing.UIndex}); porting would link to it instead of copying.");
-            }
-            if (addToLevelActors && parent is not ExportEntry { ClassName: "Level" })
-            {
-                throw new ArgumentException("addToLevelActors needs a Level as target parent (e.g. TheWorld.PersistentLevel).");
-            }
-
-            var (exportsBefore, importsBefore) = (pcc.ExportCount, pcc.ImportCount);
-            var rop = new RelinkerOptionsPackage { Cache = new PackageCache() };
-            var relinkReport = EntryImporter.ImportAndRelinkEntries(
-                EntryImporter.PortingOption.CloneAllDependencies, sourceExport, pcc, parent, true, rop, out var newEntry);
-
-            var newExport = newEntry as ExportEntry ?? throw new InvalidOperationException("Porting did not create an export.");
-            var addedToLevel = addToLevelActors && pcc.AddToLevelActorsIfNotThere(newExport);
-
-            return (ExportInspector.Row(newExport), pcc.ExportCount - exportsBefore, pcc.ImportCount - importsBefore, addedToLevel,
-                (relinkReport ?? []).Select(r => r.ToString()).ToList(), pcc.FilePath);
+            using var cache = new PackageCache();
+            var r = PortIn(source, sourceExport, pcc, targetParent, addToLevelActors, cache);
+            return (r.Ported, r.NewExportCount, r.NewImportCount, r.AddedToLevelActors, r.RelinkReport, pcc.FilePath);
         });
 
         return new PortResult(source.FilePath, targetPath, ExportInspector.Row(sourceExport), ported, newExports, newImports, added, report, backup);
     }
 
-    /// <summary>Explicit parent, else the export with the source parent's path (e.g. TheWorld.PersistentLevel), else the package root.</summary>
-    private static IEntry? ResolveParent(IMEPackage pcc, ExportEntry sourceExport, string? targetParent)
+    internal static (ExportRow Ported, int NewExportCount, int NewImportCount, bool AddedToLevelActors, List<string> RelinkReport) PortIn(
+        IMEPackage source,
+        ExportEntry sourceExport,
+        IMEPackage pcc,
+        string? targetParent,
+        bool addToLevelActors,
+        PackageCache cache,
+        IReadOnlyDictionary<string, int>? aliases = null)
     {
-        if (!string.IsNullOrWhiteSpace(targetParent)) return ExportInspector.Resolve(pcc, targetParent);
+        if (source.FilePath.Equals(pcc.FilePath, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Source and target are the same file; use export_clone.");
+        }
+
+        var parent = ResolveParent(pcc, sourceExport, targetParent, aliases);
+        if (pcc.FindEntry(Combine(parent, sourceExport.ObjectName.Instanced)) is { } existing)
+        {
+            throw new ArgumentException($"Target already has {existing.InstancedFullPath} (#{existing.UIndex}); porting would link to it instead of copying.");
+        }
+        if (addToLevelActors && parent is not ExportEntry { ClassName: "Level" })
+        {
+            throw new ArgumentException("addToLevelActors needs a Level as target parent (e.g. TheWorld.PersistentLevel).");
+        }
+
+        var (exportsBefore, importsBefore) = (pcc.ExportCount, pcc.ImportCount);
+        var rop = new RelinkerOptionsPackage { Cache = cache };
+        var relinkReport = EntryImporter.ImportAndRelinkEntries(
+            EntryImporter.PortingOption.CloneAllDependencies, sourceExport, pcc, parent, true, rop, out var newEntry);
+
+        var newExport = newEntry as ExportEntry ?? throw new InvalidOperationException("Porting did not create an export.");
+        var addedToLevel = addToLevelActors && pcc.AddToLevelActorsIfNotThere(newExport);
+
+        return (ExportInspector.Row(newExport), pcc.ExportCount - exportsBefore, pcc.ImportCount - importsBefore, addedToLevel,
+            (relinkReport ?? []).Select(r => r.ToString()).ToList());
+    }
+
+    /// <summary>Explicit parent, else the export with the source parent's path (e.g. TheWorld.PersistentLevel), else the package root.</summary>
+    private static IEntry? ResolveParent(IMEPackage pcc, ExportEntry sourceExport, string? targetParent, IReadOnlyDictionary<string, int>? aliases)
+    {
+        if (!string.IsNullOrWhiteSpace(targetParent)) return PropertyEditor.ResolveExport(pcc, targetParent, aliases);
         return sourceExport.Parent is { } p ? pcc.FindExport(p.InstancedFullPath) : null;
     }
 

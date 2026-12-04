@@ -34,10 +34,34 @@ DOTNET="${MELE_DOTNET:-dotnet.exe}"
 command -v "$DOTNET" >/dev/null || die "$DOTNET not found: set MELE_DOTNET to the Windows dotnet.exe (SDK: global.json)"
 
 cd "$ROOT"
-LECTOOL_DIR="$ROOT/tests/MeleMcp.Core.Tests/bin/lectool"
+# Stage lectool on Windows NTFS (%TEMP%, or MELE_TEST_TMP / MELE_LECTOOL_OUT) when available so building and
+# spawning lectool.exe avoid 9P overhead.
+LECTOOL_TMP=""
+if [[ -n "${MELE_LECTOOL_OUT:-}" ]]; then
+    LECTOOL_DIR="$MELE_LECTOOL_OUT"
+else
+    WIN_TMP_ROOT="${MELE_TEST_TMP:-}"
+    if [[ -z "$WIN_TMP_ROOT" ]]; then
+        WIN_TMP_RAW="$(cmd.exe /d /c 'echo %TEMP%' 2>/dev/null | tr -d '\r\n' || true)"
+        if [[ -n "$WIN_TMP_RAW" && "$WIN_TMP_RAW" != "%TEMP%" ]]; then
+            WIN_TMP_ROOT="$(wslpath -u "$WIN_TMP_RAW" 2>/dev/null || true)"
+        fi
+    fi
+    if [[ -n "$WIN_TMP_ROOT" && -d "$WIN_TMP_ROOT" && -w "$WIN_TMP_ROOT" ]]; then
+        LECTOOL_TMP="$(mktemp -d "$WIN_TMP_ROOT/mele-test-lectool-XXXXXX")"
+        LECTOOL_DIR="$LECTOOL_TMP"
+    else
+        LECTOOL_DIR="$ROOT/tests/MeleMcp.Core.Tests/bin/lectool"
+    fi
+fi
+ART_ARGS=()
+if [[ -n "${MELE_ARTIFACTS:-}" ]]; then
+    ART_ARGS=(--artifacts-path "$MELE_ARTIFACTS")
+fi
 log="$(mktemp)"
-trap 'rm -f "$log"' EXIT
-if ! "$DOTNET" build ../lectool/lectool.csproj -c Release -nologo -v q -o "$(wslpath -w "$LECTOOL_DIR")" > "$log" 2>&1; then
+trap 'rm -f "$log"; [[ -z "$LECTOOL_TMP" ]] || rm -rf "$LECTOOL_TMP"' EXIT
+if ! "$DOTNET" build ../lectool/lectool.csproj -c Release -nologo -v q \
+    ${ART_ARGS[@]+"${ART_ARGS[@]}"} -o "$(wslpath -w "$LECTOOL_DIR")" < /dev/null > "$log" 2>&1; then
     tr -d '\r' < "$log" | grep -E ' (error|erreur) ' | sort -u || tr -d '\r' < "$log" | tail -n 20
     die "lectool did not build"
 fi
@@ -54,9 +78,10 @@ status=0
 # paths. An earlier run's file goes first, so a run that stops before its tests is not read from it.
 RESULTS="$ROOT/tests/MeleMcp.Core.Tests/bin/TestResults"
 rm -f "$RESULTS/test.trx"
-"$DOTNET" test tests/MeleMcp.Core.Tests -c Release -nologo -v q --logger "console;verbosity=normal" \
+"$DOTNET" test tests/MeleMcp.Core.Tests -c Release -nologo -v q \
+    ${ART_ARGS[@]+"${ART_ARGS[@]}"} --logger "console;verbosity=normal" \
     --logger "trx;LogFileName=test.trx" --results-directory "$(wslpath -w "$RESULTS")" \
-    ${args[@]+"${args[@]}"} >> "$log" 2>&1 || status=1
+    ${args[@]+"${args[@]}"} < /dev/null >> "$log" 2>&1 || status=1
 python3 -I "$HERE/test_report.py" "$log" "$RESULTS/test.trx" ${report[@]+"${report[@]}"} || status=1
 python3 -I -u "$HERE/scenario.py" --selftest || status=1
 exit $status

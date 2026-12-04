@@ -34,8 +34,9 @@ public static class KismetTools
         [Description("Game: LE1, LE2 or LE3.")] string game,
         [Description(PackageDescription)] string package,
         [Description("Sequence export (UIndex or path), e.g. TheWorld.PersistentLevel.Main_Sequence.")] string sequence,
-        [Description("Class name of the new object.")] string className)
-        => ToolErrors.Run(() => KismetEditor.Add(PackageTools.ParseGame(game), package, sequence, className));
+        [Description("Class name of the new object.")] string className,
+        [Description("Back up the package before saving (default true; false still refuses files in the game install).")] bool backup = true)
+        => ToolErrors.Run(() => KismetEditor.Add(PackageTools.ParseGame(game), package, sequence, className, backup));
 
     [McpServerTool(Name = "kismet_link", Destructive = true),
      Description("Links two Kismet objects: output (source output link → target action input), variable (source variable slot → "
@@ -47,8 +48,24 @@ public static class KismetTools
         [Description("output, variable or event.")] string kind,
         [Description("Link name on the source, e.g. Out, Owner, Instigator.")] string link,
         [Description("Target object (UIndex or path).")] string target,
-        [Description("Input link index on the target action (output links only).")] int inputIndex = 0)
-        => ToolErrors.Run(() => KismetEditor.Link(PackageTools.ParseGame(game), package, source, kind, link, target, inputIndex));
+        [Description("Input link index on the target action (output links only).")] int inputIndex = 0,
+        [Description("Back up the package before saving (default true; false still refuses files in the game install).")] bool backup = true)
+        => ToolErrors.Run(() => KismetEditor.Link(PackageTools.ParseGame(game), package, source, kind, link, target, inputIndex, backup));
+
+    [McpServerTool(Name = "kismet_batch", Destructive = true),
+     Description("Creates Kismet objects, links them, and sets properties inside one sequence in a single package save. "
+                 + "All aliases, link slots and property paths are validated in memory before writing. "
+                 + "Object aliases can be used in links (source/target) and sets (export, or @<alias> for object-reference values). "
+                 + "Refuses files inside the game install.")]
+    public static KismetBatchResult KismetBatch(
+        [Description("Game: LE1, LE2 or LE3.")] string game,
+        [Description(PackageDescription)] string package,
+        [Description("Sequence export (UIndex or path), e.g. TheWorld.PersistentLevel.Main_Sequence.")] string sequence,
+        [Description("Objects to create in order: each has name (unique alias, not starting with #) and className.")] KismetBatchObject[]? objects = null,
+        [Description("Links to create: each has source, kind (output/variable/event), link, target, optional inputIndex (default 0). Source/target accept an alias, UIndex or path.")] KismetBatchLink[]? links = null,
+        [Description("Property changes: each has export (alias, UIndex or path), propertyPath, and value (@<alias> resolves to #<uIndex> for object refs).")] PropertyChange[]? sets = null,
+        [Description("Back up the package before saving (default true; false still refuses files in the game install).")] bool backup = true)
+        => ToolErrors.Run(() => KismetEditor.Batch(PackageTools.ParseGame(game), package, sequence, objects ?? [], links ?? [], sets ?? [], backup));
 
     [McpServerTool(Name = "level_build", Destructive = true),
      Description("Builds an LE1 level from a YAML file. The level itself: vanilla sub-levels it shows (LevelStreamingKismet entries and a "

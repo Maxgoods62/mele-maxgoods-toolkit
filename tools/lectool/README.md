@@ -1,7 +1,7 @@
 # lectool
 
 lectool is a small command-line program on Legendary Explorer Core (LEC). This page covers when to use it, how to build
-and run it, and all 27 commands with their games.
+and run it, its persistent/batch modes, and all commands with their games.
 
 ## When to use it
 
@@ -81,9 +81,17 @@ makes a referenced or added texture a top-level copy, its image from a same-size
 
 ## Strings
 
-`tlkpackage <outPcc> <strings.tsv> [--ids-from <other.tsv>]` (LE1) replaces `<outPcc>` with one language of a mod's
+`tlkpackage <outPcc> <strings.tsv> [--ids-from <other.tsv>] [--unescape-newlines]` (LE1) replaces `<outPcc>` with one language of a mod's
 GlobalTlk. The strings file is UTF-8, each line an id, one tab and the text; empty and `#` lines are skipped.
-`--ids-from` requires exactly the ids of another file.
+`--ids-from` requires exactly the ids of another file. `--unescape-newlines` converts literal `\n` sequences in string values to real line breaks.
+
+## Persistent and batch modes
+
+- `serve`: reads one UTF-8 NDJSON request per line from stdin and writes one NDJSON reply per line to stdout, reusing signature-keyed caches (game files, table-only import cache, `--like` keysets, global `RefShaderCache` parameter sets, and a bounded read-only source package cache) across commands. Exits 0 on EOF or `{"id": 1, "op": "quit"}`.
+  - Single request: `{"id": 1, "game": "LE1", "args": ["pkglist", "D:\\x.pcc"], "outFile": "...", "env": {...}}` -> `{"id": 1, "exitCode": 0, "stdout": "...", "stderr": "..."}`.
+  - Batch request: `{"id": 2, "op": "batch", "parallel": true, "jobs": 0, "commands": [...]}` -> `{"id": 2, "exitCode": 0, "results": [...]}`.
+- `batch [--jobs <n>] [--sequential]`: reads NDJSON command lines from stdin until EOF, executes them in parallel (or sequentially) with shared caches, prints NDJSON replies in input order, and exits 0 iff every command succeeded.
+- `scripts/lectool_daemon.py` and `scripts/lectool_call.py` wrap `serve` behind a local Unix socket (`MELE_LECTOOL_SOCK`); `tools/build-lib.sh` manages the shared NTFS tool cache and daemon lifecycle.
 
 ## Bio2DA data tables
 

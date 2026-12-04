@@ -29,12 +29,22 @@ public static class PackageWriter
 
     public static (T Result, string BackupPath) Edit<T>(MEGame game, string fileOrPath, Func<IMEPackage, T> mutate)
     {
+        var (result, backup) = Edit(game, fileOrPath, backup: true, mutate);
+        return (result, backup!);
+    }
+
+    /// <summary>
+    /// Opens, refuses game-install files, mutates, optionally backs up, and atomically saves a package.
+    /// <paramref name="backup"/> false skips the backup copy for disposable build scratch files; game-install refusal and atomic write still apply.
+    /// </summary>
+    public static (T Result, string? BackupPath) Edit<T>(MEGame game, string fileOrPath, bool backup, Func<IMEPackage, T> mutate)
+    {
         using var pcc = PackageInspector.Open(game, fileOrPath);
         EnsureWritable(pcc.Game, pcc.FilePath);
         var result = mutate(pcc);
-        var backup = Backup(pcc.FilePath);
-        WriteBeside(pcc, pcc.FilePath, backup);
-        return (result, backup);
+        var copy = backup ? Backup(pcc.FilePath) : null;
+        WriteBeside(pcc, pcc.FilePath, copy);
+        return (result, copy);
     }
 
     /// <summary>

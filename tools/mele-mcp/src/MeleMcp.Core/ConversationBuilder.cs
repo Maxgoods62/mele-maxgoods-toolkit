@@ -116,9 +116,11 @@ public static partial class ConversationBuilder
                 conv ??= ExportInspector.Resolve(pcc, conversation);
                 if (conv.ClassName != "BioConversation") throw new ArgumentException($"#{conv.UIndex} is a {conv.ClassName}, not a BioConversation.");
 
-                var labels = PlaceNodes(pcc, conv, spec, notes, out var placed);
-                var built = ApplyFields(game, conv, spec, labels, placed, strings, notes);
-                var start = ApplyStart(conv, spec, labels);
+                var session = new ConversationEditor.EditSession(pcc, conv);
+                var labels = PlaceNodes(pcc, session, spec, notes, out var placed);
+                var built = ApplyFields(game, session, spec, labels, placed, strings, notes);
+                var start = ApplyStart(session, spec, labels);
+                session.Flush();
                 tlkFiles.AddRange(WriteLocalStrings(pcc, conv, strings, spec.DefaultLanguage));
                 return (ExportInspector.Row(conv), created, built, start, pcc.FilePath);
             });
@@ -130,8 +132,11 @@ public static partial class ConversationBuilder
             {
                 var language = LanguageOfFile(Path.GetFileNameWithoutExtension(globalPath));
                 var edit = TalkFiles.Set(game, globalPath, StringsFor(strings, language, spec.DefaultLanguage), null);
-                backups.Add(edit.BackupPath);
-                written.Wrote(edit.Path, edit.BackupPath);
+                if (edit.BackupPath is not null)
+                {
+                    backups.Add(edit.BackupPath);
+                    written.Wrote(edit.Path, edit.BackupPath);
+                }
                 tlkFiles.Add($"{Path.GetFileName(globalPath)} ({language})");
             }
 
@@ -145,20 +150,20 @@ public static partial class ConversationBuilder
     /// Pass 1: gives every node a label, adding the ones whose strref is not in the conversation yet, and moves an
     /// existing node to its 'strref' (with its voice track and lip sync).
     /// </summary>
-    private static Dictionary<string, string> PlaceNodes(IMEPackage pcc, ExportEntry conv, Spec spec, List<string> notes, out Dictionary<string, Placed> placed)
+    private static Dictionary<string, string> PlaceNodes(IMEPackage pcc, ConversationEditor.EditSession session, Spec spec, List<string> notes, out Dictionary<string, Placed> placed)
     {
         var labels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         placed = new Dictionary<string, Placed>(StringComparer.OrdinalIgnoreCase);
+        var props = session.Props;
         foreach (var node in spec.Nodes)
         {
-            var props = conv.GetProperties();
             if (node.Existing)
             {
                 var (isReply, index) = ConversationEditor.ParseNode(node.Name);
                 if (index >= ConversationEditor.NodeList(props, isReply).Count) throw new ArgumentException($"line {node.Line}: {node.Name} does not exist.");
                 var label = node.Name.ToUpperInvariant();
                 var changes = new List<string>();
-                if (node.StrRef is { } strRef && ConversationEditor.SetTextIn(pcc, conv, label, strRef) is { } retext)
+                if (node.StrRef is { } strRef && ConversationEditor.SetTextIn(pcc, session.Conv, label, strRef, session) is { } retext)
                 {
                     changes.Add($"strref ${retext.OldStrRef} → ${strRef}");
                     if (retext.FaceFxLines.Count > 0) changes.Add($"lip sync {string.Join(", ", retext.FaceFxLines)}");
@@ -170,7 +175,15 @@ public static partial class ConversationBuilder
             }
 
             var list = ConversationEditor.NodeList(props, node.IsReply);
-            var found = list.ToList().FindIndex(n => n.GetProp<StringRefProperty>("srText")?.Value == node.StrRef);
+            var found = -1;
+            for (var i = 0; i < list.Count; i++)
+            {
+                if (list[i].GetProp<StringRefProperty>("srText")?.Value == node.StrRef)
+                {
+                    found = i;
+                    break;
+                }
+            }
             if (found >= 0)
             {
                 labels[node.Name] = $"{(node.IsReply ? 'R' : 'E')}{found}";
@@ -184,7 +197,7 @@ public static partial class ConversationBuilder
             {
                 throw new ArgumentException($"line {template.Line}: '{node.Name}' is {(node.IsReply ? "a reply" : "an entry")}; copy a template of the same kind.");
             }
-            var added = ConversationEditor.AddNodeIn(pcc, conv, templateLabel, node.StrRef!.Value, node.Length, keepPlot: false);
+            var added = ConversationEditor.AddNodeIn(pcc, session.Conv, templateLabel, node.StrRef!.Value, node.Length, keepPlot: false, session);
             labels[node.Name] = added.Label;
             placed[node.Name] = new Placed("added", []);
             notes.AddRange(added.Notes.Select(n => $"{node.Name}: {n}"));
@@ -193,14 +206,17 @@ public static partial class ConversationBuilder
     }
 
     /// <summary>Pass 2: plot fields, wheels, next lines and lengths; collects the strings to write.</summary>
-    private static List<BuiltNode> ApplyFields(MEGame game, ExportEntry conv, Spec spec, Dictionary<string, string> labels, Dictionary<string, Placed> placed,
+    private static List<BuiltNode> ApplyFields(MEGame game, ConversationEditor.EditSession session, Spec spec, Dictionary<string, string> labels, Dictionary<string, Placed> placed,
                                                Dictionary<int, Dictionary<string, string>> strings, List<string> notes)
     {
+        var props = session.Props;
         // Wheel text and category already used for each reply, for choices that do not give them.
         var known = new Dictionary<int, (int Paraphrase, NameReference Category)>();
-        foreach (var entry in ConversationEditor.NodeList(conv.GetProperties(), replies: false))
+        foreach (var entry in ConversationEditor.NodeList(props, replies: false))
         {
-            foreach (var choice in entry.GetProp<ArrayProperty<StructProperty>>("ReplyListNew")?.ToList() ?? [])
+            var choices = entry.GetProp<ArrayProperty<StructProperty>>("ReplyListNew");
+            if (choices is null) continue;
+            foreach (var choice in choices)
             {
                 var index = choice.GetProp<IntProperty>("nIndex")?.Value ?? -1;
                 if (index >= 0 && !known.ContainsKey(index) && choice.GetProp<EnumProperty>("Category") is { } category)
@@ -211,12 +227,11 @@ public static partial class ConversationBuilder
         }
         var byLabel = spec.Nodes.ToDictionary(n => labels[n.Name], n => n, StringComparer.OrdinalIgnoreCase);
 
-        var built = new List<BuiltNode>();
+        var built = new List<BuiltNode>(spec.Nodes.Count);
         foreach (var node in spec.Nodes)
         {
             var label = labels[node.Name];
             var (isReply, index) = ConversationEditor.ParseNode(label);
-            var props = conv.GetProperties();
             var n = ConversationEditor.NodeList(props, isReply)[index].Properties;
             var changes = placed[node.Name].Changes;
             var strRef = n.GetProp<StringRefProperty>("srText")?.Value;
@@ -232,11 +247,13 @@ public static partial class ConversationBuilder
                 n.AddOrReplaceProp(new IntProperty(cond.Func, "nConditionalFunc"));
                 n.AddOrReplaceProp(new IntProperty(cond.Param, "nConditionalParam"));
                 n.AddOrReplaceProp(new BoolProperty(cond.IsFunction, "bFireConditional"));
+                session.Dirty = true;
                 changes.Add(cond.Func < 0 ? "no condition" : cond.IsFunction ? $"if conditional {cond.Func}({cond.Param})" : $"if bool {cond.Func}({cond.Param})");
             }
             if (node.Transition is { } transition)
             {
                 n.AddOrReplaceProp(new IntProperty(transition, "nStateTransition"));
+                session.Dirty = true;
                 changes.Add(transition < 0 ? "no transition" : $"transition {transition}");
             }
             if (node.Wheel is { Text: { } wheelText, StrRef: { } wheelStrRef } wheel) Collect(strings, wheelStrRef, wheelText, wheel.Line);
@@ -269,6 +286,7 @@ public static partial class ConversationBuilder
                     }));
                 }
                 n.AddOrReplaceProp(list);
+                session.Dirty = true;
                 changes.Add($"wheel {string.Join(", ", replies.Select(r => Label(labels, r.To)))}");
             }
             if (node.Then is { } then)
@@ -282,13 +300,13 @@ public static partial class ConversationBuilder
                     next.Add(new IntProperty(toIndex));
                 }
                 n.AddOrReplaceProp(next);
+                session.Dirty = true;
                 changes.Add(then.Count == 0 ? "ends the conversation" : $"then {string.Join(", ", then.Select(t => Label(labels, t)))}");
             }
-            conv.WriteProperties(props);
 
             if (node.Length is { } length && placed[node.Name].Action != "added")
             {
-                if (ConversationEditor.SetLengthIn(conv, isReply, index, length)) changes.Add($"length {length.ToString(CultureInfo.InvariantCulture)} s");
+                if (ConversationEditor.SetLengthIn(session, isReply, index, length)) changes.Add($"length {length.ToString(CultureInfo.InvariantCulture)} s");
                 else notes.Add($"{node.Name}: no node data, length not set.");
             }
             built.Add(new BuiltNode(node.Name, label, placed[node.Name].Action, strRef, changes));
@@ -296,9 +314,9 @@ public static partial class ConversationBuilder
         return built;
     }
 
-    private static List<string> ApplyStart(ExportEntry conv, Spec spec, Dictionary<string, string> labels)
+    private static List<string> ApplyStart(ConversationEditor.EditSession session, Spec spec, Dictionary<string, string> labels)
     {
-        var props = conv.GetProperties();
+        var props = session.Props;
         if (spec.Start is null) return props.GetProp<ArrayProperty<IntProperty>>("m_StartingList")?.Select(i => $"E{i.Value}").ToList() ?? [];
 
         var starts = new ArrayProperty<IntProperty>("m_StartingList");
@@ -309,7 +327,7 @@ public static partial class ConversationBuilder
             starts.Add(new IntProperty(index));
         }
         props.AddOrReplaceProp(starts);
-        conv.WriteProperties(props);
+        session.Dirty = true;
         return starts.Select(i => $"E{i.Value}").ToList();
     }
 

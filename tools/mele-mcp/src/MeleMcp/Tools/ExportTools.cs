@@ -81,16 +81,18 @@ public static class ExportTools
         [Description("New value: number, True/False, name, string, $123 for a TLK string ref, #123 for an object reference (0 = None). "
                      + "An enum takes one of its value names, alone or as export_get prints it (EnumType.VALUE); a name the enum lacks is refused. "
                      + "A string may come in the double quotes export_get prints: they are not stored. "
-                     + "A change's Note says when the value was changed on the way in or could not be checked.")] string value)
-        => ToolErrors.Run(() => PropertyEditor.SetProperties(PackageTools.ParseGame(game), package, [new PropertyChange(export, propertyPath, value)]));
+                     + "A change's Note says when the value was changed on the way in or could not be checked.")] string value,
+        [Description("Back up the package before saving (default true; false still refuses files in the game install).")] bool backup = true)
+        => ToolErrors.Run(() => PropertyEditor.SetProperties(PackageTools.ParseGame(game), package, [new PropertyChange(export, propertyPath, value)], backup));
 
     [McpServerTool(Name = "export_set_batch", Destructive = true),
      Description("Sets several leaf properties (any exports of one package) and saves once. All paths are validated before writing." + MissingRule + WriteRule)]
     public static PropertyEdits ExportSetBatch(
         [Description("Game: LE1, LE2 or LE3.")] string game,
         [Description(PackageDescription)] string package,
-        [Description("Changes: each has export (UIndex/path/name), propertyPath (dot path, [i] for arrays) and value (same formats as export_set).")] PropertyChange[] changes)
-        => ToolErrors.Run(() => PropertyEditor.SetProperties(PackageTools.ParseGame(game), package, changes));
+        [Description("Changes: each has export (UIndex/path/name), propertyPath (dot path, [i] for arrays) and value (same formats as export_set).")] PropertyChange[] changes,
+        [Description("Back up the package before saving (default true; false still refuses files in the game install).")] bool backup = true)
+        => ToolErrors.Run(() => PropertyEditor.SetProperties(PackageTools.ParseGame(game), package, changes, backup));
 
     [McpServerTool(Name = "export_clone", Destructive = true),
      Description("Duplicates an export and all its children; references inside the copy are relinked to the copied objects. "

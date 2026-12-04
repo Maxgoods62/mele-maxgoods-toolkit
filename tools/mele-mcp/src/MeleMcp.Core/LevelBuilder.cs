@@ -253,10 +253,10 @@ public static class LevelBuilder
         // streams it under, and the other name of its pair (the vanilla file, or its fork) is renamed in place.
         var map = Path.GetFileNameWithoutExtension(package);
         var levels = spec.Streaming?.Levels ?? [];
-        var prepared = levels.Select(l => (File: l, Entries: spec.Vanilla.Where(v => v.File.Equals(l, StringComparison.OrdinalIgnoreCase)).ToList()))
+        var forkTargets = levels.Select(l => (File: l, Entries: spec.Vanilla.Where(v => v.File.Equals(l, StringComparison.OrdinalIgnoreCase)).ToList()))
             .Where(f => f.Entries.Count > 0)
-            .Select(f => ForkBuilder.Prepare(game, package, f.File, f.Entries))
             .ToList();
+        var prepared = PrepareForks(game, package, forkTargets);
         if (prepared.SelectMany(p => p.Refusals).ToList() is { Count: > 0 } refusals)
         {
             // Before the level is created too. An out= copy this build made is named by the PartialBuildException instead.
@@ -289,21 +289,21 @@ public static class LevelBuilder
             }
             // No 'streaming' (any more): the forks an earlier build streamed name their vanilla files again, and are deleted below.
             else left = LevelStreams.DropAllForks(game, pcc, level, levelChanges);
-            if (spec.PostProcess is { } post) LevelStreams.SetPostProcess(game, pcc, level, post.Package, post.Line, levelChanges);
+            if (spec.PostProcess is { } post) LevelStreams.SetPostProcess(game, pcc, level, post.Package, post.Line, cache, levelChanges);
             // The first copy of a name is the one the build keeps (levels.json names it): its lights take the vanilla: entries keyed by its
             // source file, and the source's own values where they have none (docs/design/in-game-editor.md §12.4).
             var copies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var light in spec.CharacterLights)
             {
                 var source = light.Package ?? throw new ArgumentException($"line {light.Line}: a character light needs a 'package'.");
-                var copy = LevelStreams.SetLight(game, pcc, level, source, light.Actor, light.Line, levelChanges);
+                var copy = LevelStreams.SetLight(game, pcc, level, source, light.Actor, light.Line, cache, levelChanges);
                 if (!copies.Add(copy.ObjectName.Instanced)) continue;
                 var entries = CopyEntries(spec, source, copy.ObjectName.Instanced);
                 if (copy.ClassName == "StaticLightCollectionActor") SlcaLights.SetCopy(game, copy, source, light.Actor, entries, cache, levels, ForkBuilder.DlcOf(package), levelChanges);
                 else if (entries.Count > 0) throw new ArgumentException($"line {entries[0].Line}: {entries[0].File}.{entries[0].Collection} is a {copy.ClassName} in the level, not a light collection.");
             }
             var template = spec.StartPointTemplate is { } t ? (t.Package ?? throw new ArgumentException($"line {t.Line}: 'startPointTemplate' needs a 'package'."), t.Actor) : ((string, string)?)null;
-            foreach (var start in spec.StartPoints) LevelStreams.SetStartPoint(game, pcc, level, start, template, levelChanges);
+            foreach (var start in spec.StartPoints) LevelStreams.SetStartPoint(game, pcc, level, start, template, cache, levelChanges);
             if (spec.Squad is { } squad)
             {
                 var sequence = pcc.FindExport(MainSequence) ?? throw new ArgumentException($"line {squad.Line}: the level has no {MainSequence}.");
@@ -370,12 +370,21 @@ public static class LevelBuilder
             {
                 var language = LanguageOfFile(Path.GetFileNameWithoutExtension(globalPath));
                 var edit = TalkFiles.Set(game, globalPath, StringsFor(spec.Strings, language, spec.DefaultLanguage), null);
-                Wrote(edit.Path, edit.BackupPath);
+                if (edit.BackupPath is not null) Wrote(edit.Path, edit.BackupPath);
                 tlkFiles.Add($"{Path.GetFileName(globalPath)} ({language})");
             }
         }
 
         return new LevelBuildResult(package, create, levelChanges, npcs, usables, props, lights, spec.Strings.Count, tlkFiles, config, missing, notes, backups, forks, levelsFile);
+    }
+
+    /// <summary>Prepares streamed-file forks in parallel when there are multiple files, keeping the YAML's deterministic order.</summary>
+    private static List<ForkBuilder.PreparedFork> PrepareForks(MEGame game, string package, List<(string File, List<ForkBuilder.Entry> Entries)> targets)
+    {
+        if (targets.Count <= 1) return targets.Select(f => ForkBuilder.Prepare(game, package, f.File, f.Entries)).ToList();
+        var results = new ForkBuilder.PreparedFork[targets.Count];
+        Parallel.For(0, targets.Count, i => results[i] = ForkBuilder.Prepare(game, package, targets[i].File, targets[i].Entries));
+        return [.. results];
     }
 
     /// <summary>The folders under mod_build out= before the build; null without out=.</summary>

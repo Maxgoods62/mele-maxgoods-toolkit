@@ -71,51 +71,78 @@ public static partial class ScriptCompile
 
     /// <summary>
     /// Compiles into an open package and leaves it changed in memory, so that a later compile sees this one, as M3 applies a merge mod's
-    /// changes in order. Saving is the caller's.
+    /// changes in order. Saving is the caller's. When <paramref name="sharedLib"/> and <paramref name="sharedUsop"/> are provided,
+    /// the caller's already-initialized <see cref="FileLib"/> is reused (and refreshed after a successful compile) instead of
+    /// reparsing all base script packages for every change.
     /// </summary>
-    internal static ScriptRun CompileInto(ExportEntry target, string text)
+    internal static ScriptRun CompileInto(ExportEntry target, string text, FileLib? sharedLib = null, UnrealScriptOptionsPackage? sharedUsop = null)
     {
         var pcc = target.FileRef;
         var name = target.ObjectName.Instanced;
         var how = HowToCompile(target, text);
         var vTableBefore = VTable(target);
 
-        using var cache = new PackageCache();
-        var usop = new UnrealScriptOptionsPackage { Cache = cache };
-        using var lib = new FileLib(pcc);
-        if (!lib.Initialize(usop))
+        PackageCache? ownedCache = null;
+        FileLib? ownedLib = null;
+        try
         {
-            throw new InvalidOperationException("Script symbols failed to load: " + string.Join("; ", lib.InitializationLog.Content.Take(5)));
-        }
+            UnrealScriptOptionsPackage usop;
+            FileLib lib;
+            if (sharedLib is not null && sharedUsop is not null)
+            {
+                usop = sharedUsop;
+                lib = sharedLib;
+            }
+            else
+            {
+                ownedCache = new PackageCache();
+                usop = new UnrealScriptOptionsPackage { Cache = ownedCache };
+                ownedLib = new FileLib(pcc);
+                if (!ownedLib.Initialize(usop))
+                {
+                    throw new InvalidOperationException("Script symbols failed to load: " + string.Join("; ", ownedLib.InitializationLog.Content.Take(5)));
+                }
+                lib = ownedLib;
+            }
 
-        var log = how switch
-        {
-            "function" => UnrealScriptCompiler.CompileFunction(target, text, lib, usop).log,
-            "state" => UnrealScriptCompiler.CompileState(target, text, lib, usop).log,
-            "class" => UnrealScriptCompiler.CompileClass(pcc, text, lib, usop, target, target.Parent, intendedClassName: name).log,
-            _ => UnrealScriptCompiler.AddOrReplaceInClass(target, text, lib, usop),
-        };
+            var log = how switch
+            {
+                "function" => UnrealScriptCompiler.CompileFunction(target, text, lib, usop).log,
+                "state" => UnrealScriptCompiler.CompileState(target, text, lib, usop).log,
+                "class" => UnrealScriptCompiler.CompileClass(pcc, text, lib, usop, target, target.Parent, intendedClassName: name).log,
+                _ => UnrealScriptCompiler.AddOrReplaceInClass(target, text, lib, usop),
+            };
 
-        var inSource = how == AddToClass ? text.Length : int.MaxValue;
-        var errors = Messages(log, log.AllErrors, inSource);
-        // LEC gives some rejections no message at all (function text for a state export), and renames the export to the source's name.
-        if (errors.Count == 0 && !log.Content.Any(m => m.Message == "Compiled!")) errors.Add(new ScriptMessage($"The source is not a {how} declaration.", null, null));
-        if (!target.ObjectName.Instanced.Equals(name, StringComparison.OrdinalIgnoreCase))
-        {
-            errors.Add(new ScriptMessage($"The source declares '{target.ObjectName.Instanced}', the target export is '{name}'.", null, null));
-        }
-        var compiled = errors.Count == 0 && !log.HasErrors && !log.HasLexErrors;
+            var inSource = how == AddToClass ? text.Length : int.MaxValue;
+            var errors = Messages(log, log.AllErrors, inSource);
+            // LEC gives some rejections no message at all (function text for a state export), and renames the export to the source's name.
+            if (errors.Count == 0 && !log.Content.Any(m => m.Message == "Compiled!")) errors.Add(new ScriptMessage($"The source is not a {how} declaration.", null, null));
+            if (!target.ObjectName.Instanced.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                errors.Add(new ScriptMessage($"The source declares '{target.ObjectName.Instanced}', the target export is '{name}'.", null, null));
+            }
+            var compiled = errors.Count == 0 && !log.HasErrors && !log.HasLexErrors;
+            if (compiled && sharedLib is not null)
+            {
+                sharedLib.ReInitializeFile(usop);
+            }
 
-        var warnings = new List<string>();
-        if (CoreFile().IsMatch(Path.GetFileNameWithoutExtension(pcc.FilePath)))
-        {
-            warnings.Add($"{Path.GetFileName(pcc.FilePath)} is a core file, never shipped whole: this copy is fine to work on, shipping the change needs an M3 merge mod (.m3m).");
+            var warnings = new List<string>();
+            if (CoreFile().IsMatch(Path.GetFileNameWithoutExtension(pcc.FilePath)))
+            {
+                warnings.Add($"{Path.GetFileName(pcc.FilePath)} is a core file, never shipped whole: this copy is fine to work on, shipping the change needs an M3 merge mod (.m3m).");
+            }
+            if (compiled && vTableBefore is not null && !vTableBefore.SequenceEqual(VTable(target)!))
+            {
+                warnings.Add($"The virtual function table of {name} changed: subclasses keep their own copy of it, and LEC does not update them.");
+            }
+            return new ScriptRun(how, compiled, errors, Messages(log, log.AllWarnings, inSource), warnings);
         }
-        if (compiled && vTableBefore is not null && !vTableBefore.SequenceEqual(VTable(target)!))
+        finally
         {
-            warnings.Add($"The virtual function table of {name} changed: subclasses keep their own copy of it, and LEC does not update them.");
+            ownedLib?.Dispose();
+            ownedCache?.Dispose();
         }
-        return new ScriptRun(how, compiled, errors, Messages(log, log.AllWarnings, inSource), warnings);
     }
 
     internal static string ReadSource(string? source, string? sourceFile)

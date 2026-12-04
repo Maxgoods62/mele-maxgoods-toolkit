@@ -251,13 +251,13 @@ public sealed class GlobalTalkTables
     public Answer Find(int id, string code, TlkGender gender)
     {
         var tables = DlcTables(code, gender);
-        // The base game's strings are read only when no DLC table answers first: Startup files are 45 MB each.
-        var baseTable = BaseTable(code, gender);
         // 1. The Autoload ASI's override search: flagged tables only, last loaded first, the base game's (loaded first) last.
         for (var i = tables.Count - 1; i >= 0; i--)
         {
             if (tables[i].NotForServer && tables[i].Strings.TryGetValue(id, out var text)) return new Answer(text, tables[i]);
         }
+        // Only touch Startup_<code>.pcc once no flagged DLC table answered.
+        var baseTable = BaseTable(code, gender);
         if (baseTable is { NotForServer: true } && baseTable.Strings.TryGetValue(id, out var flagged)) return new Answer(flagged, baseTable);
         // 2. The game's own search: every table, last loaded first.
         for (var i = tables.Count - 1; i >= 0; i--)
@@ -266,6 +266,25 @@ public sealed class GlobalTalkTables
         }
         if (baseTable is not null && baseTable.Strings.TryGetValue(id, out var vanilla)) return new Answer(vanilla, baseTable);
         return new Answer("", null);
+    }
+
+    /// <summary>
+    /// Pre-loads the per-file TLK cache in parallel for all files referenced by <paramref name="codes"/> (DLC GlobalTlk
+    /// files plus Startup headers), avoiding serial I/O across 13 languages while preserving single-threaded model order.
+    /// </summary>
+    internal void Warm(IReadOnlyList<string> codes)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var code in codes)
+        {
+            foreach (var line in Lines)
+            {
+                if (FileFor(line.Package, code) is { } choice) paths.Add(choice.File);
+            }
+            if (FileFor("Startup", code) is { } baseChoice) paths.Add(baseChoice.File);
+        }
+        if (paths.Count <= 1) return;
+        Parallel.ForEach(paths, path => _ = TlkFile.GetCached(path));
     }
 
     /// <summary>&lt;Export&gt; for female, &lt;Export&gt;_M for male.</summary>
@@ -390,28 +409,74 @@ public sealed class GlobalTalkTables
     /// <summary>The table an export of the file holds, or null when the file has no BioTlkFile of that path.</summary>
     private Table? TableIn(FileChoice file, Line? line, string export)
     {
-        if (!files.TryGetValue(file.File, out var tlk)) files[file.File] = tlk = new TlkFile(file.File);
+        if (!files.TryGetValue(file.File, out var tlk)) files[file.File] = tlk = TlkFile.GetCached(file.File);
         return tlk.Flags.TryGetValue(export, out var flag)
             ? new Table(line, file, export, flag, new LazyStrings(new Lazy<IReadOnlyDictionary<int, string>>(() => tlk.Strings.Value[export])))
             : null;
     }
 
     /// <summary>
-    /// A package's BioTlkFile exports: their flags from the export table, read at once, and their strings, read the first
-    /// time a lookup needs them. A Startup file is 45 MB, and the base game's table answers only what no DLC table has.
+    /// A package's BioTlkFile exports: their flags from the export table, and their strings.
+    /// Small packages (DLC GlobalTlks) read flags and strings in one pass; large packages (45 MB Startup files)
+    /// read only flags up front and defer strings until first lookup. Process-wide cache keyed by
+    /// (canonical path, length, lastWriteTimeUtc) so modified files reload automatically and repeated calls are instant.
     /// </summary>
     private sealed class TlkFile
     {
+        private readonly record struct CacheKey(string Path, long Length, long WriteTicks);
+
+        private const long EagerStringsMaxBytes = 2L * 1024 * 1024;
+        private const int MaxCacheEntries = 256;
+
+        private static readonly object CacheGate = new();
+        private static readonly Dictionary<CacheKey, TlkFile> Cache = [];
+
         public readonly Dictionary<string, bool> Flags = new(StringComparer.OrdinalIgnoreCase);
         public readonly Lazy<Dictionary<string, IReadOnlyDictionary<int, string>>> Strings;
 
-        public TlkFile(string path)
+        public static TlkFile GetCached(string path)
         {
+            var info = new FileInfo(path);
+            if (!info.Exists) return new TlkFile(path, eager: false);
+            var key = new CacheKey(GamePaths.Canonical(path).ToUpperInvariant(), info.Length, info.LastWriteTimeUtc.Ticks);
+            lock (CacheGate)
+            {
+                if (Cache.TryGetValue(key, out var cached)) return cached;
+            }
+
+            var created = new TlkFile(path, eager: info.Length <= EagerStringsMaxBytes);
+            lock (CacheGate)
+            {
+                if (Cache.TryGetValue(key, out var race)) return race;
+                if (Cache.Count >= MaxCacheEntries) Cache.Clear();
+                Cache[key] = created;
+            }
+            return created;
+        }
+
+        private TlkFile(string path, bool eager)
+        {
+            if (eager)
+            {
+                using var pcc = MEPackageHandler.UnsafePartialLoad(path, e => e.ClassName == "BioTlkFile");
+                var tables = new Dictionary<string, IReadOnlyDictionary<int, string>>(StringComparer.OrdinalIgnoreCase);
+                foreach (var e in pcc.Exports.Where(e => e.ClassName == "BioTlkFile"))
+                {
+                    Flags.TryAdd(e.InstancedFullPath, ((ulong)e.ObjectFlags & NotForServer) != 0);
+                    var strings = new Dictionary<int, string>();
+                    // An id twice in one table: the first, as LEC's FindDataById finds it. Which one the game takes is not known.
+                    foreach (var s in new ME1TalkFile(e).StringRefs) strings.TryAdd(s.StringID, s.Data ?? "");
+                    tables.TryAdd(e.InstancedFullPath, strings);
+                }
+                Strings = new Lazy<Dictionary<string, IReadOnlyDictionary<int, string>>>(tables);
+                return;
+            }
+
             using (var header = MEPackageHandler.UnsafePartialLoad(path, _ => false))
             {
                 foreach (var e in header.Exports.Where(e => e.ClassName == "BioTlkFile")) Flags.TryAdd(e.InstancedFullPath, ((ulong)e.ObjectFlags & NotForServer) != 0);
             }
-            Strings = new Lazy<Dictionary<string, IReadOnlyDictionary<int, string>>>(() => Read(path));
+            Strings = new Lazy<Dictionary<string, IReadOnlyDictionary<int, string>>>(() => Read(path), LazyThreadSafetyMode.ExecutionAndPublication);
         }
 
         private static Dictionary<string, IReadOnlyDictionary<int, string>> Read(string path)

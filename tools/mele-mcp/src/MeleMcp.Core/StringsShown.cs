@@ -179,6 +179,8 @@ public static partial class StringsShown
             foreach (var (code, file) in expected) foreach (var id in file.Strings.Keys) From(id, $"expected: {Path.GetFileName(file.Path)}");
         }
 
+        model.Warm(codes);
+
         var raw = new List<ShownFinding>();
         FolderFindings(model, own, givenNames, raw);
         LineFindings(model, subject.Count > 0 ? model.Lines.Where(l => own.Contains(l.Owner.Name)).ToList() : model.Lines, codes, raw);
@@ -542,36 +544,26 @@ public static partial class StringsShown
         var ini = ModInstaller.ReadIni(Path.Combine(dlc.Path, "AutoLoad.ini"));
         var packages = Directory.EnumerateFiles(dlc.Path, "*.pcc", SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase).ToList();
         var ownForced = OwnForcedPackages(packages, ini);
-        foreach (var path in packages)
+        var perPackage = new PackageScan[packages.Count];
+        if (packages.Count <= 1)
         {
-            var file = Path.GetFileName(path);
-            if (TablePackage(Path.GetFileNameWithoutExtension(path), tablePackages) is { } package)
+            for (var i = 0; i < packages.Count; i++) perPackage[i] = ScanPackage(packages[i], tablePackages, ownForced);
+        }
+        else
+        {
+            Parallel.For(0, packages.Count, i => perPackage[i] = ScanPackage(packages[i], tablePackages, ownForced));
+        }
+        foreach (var scan in perPackage)
+        {
+            if (scan.TablePackage is not null) ownPackages.Add(scan.TablePackage);
+            skippedLocal += scan.SkippedLocal;
+            foreach (var (id, source) in scan.Entries) from(id, source);
+            foreach (var (where, idSet) in scan.Copies)
             {
-                ownPackages.Add(package);
-                using var tlk = MEPackageHandler.UnsafePartialLoad(path, e => e.ClassName == "BioTlkFile");
-                foreach (var e in tlk.Exports.Where(e => e.ClassName == "BioTlkFile")) foreach (var s in new ME1TalkFile(e).StringRefs) from(s.StringID, $"defined: {package}");
-                continue;
+                if (!copies.TryGetValue(where, out var set)) copies[where] = set = [];
+                set.UnionWith(idSet);
             }
-            using var pcc = MEPackageHandler.UnsafePartialLoad(path, e => e.ClassName == "BioTlkFile" || !NoStrings.Contains(e.ClassName));
-            var local = pcc.Exports.Where(e => e.ClassName == "BioTlkFile").SelectMany(e => new ME1TalkFile(e).StringRefs.Select(s => s.StringID)).ToHashSet();
-            foreach (var exp in pcc.Exports.Where(e => !NoStrings.Contains(e.ClassName)))
-            {
-                // A ForcedExport under another package's name is a copy of that package's object (LE1CP's ModSettingsSubmenu, which
-                // a menu page needs to compile): the game uses the original once that package is loaded, so its ids are not the mod's.
-                var top = Top(exp);
-                var copy = exp.IsForcedExport && !ownForced.Contains(top);
-                void Use(int id, string source)
-                {
-                    if (id <= 0) return;
-                    if (local.Contains(id)) skippedLocal++;
-                    else if (copy) (copies.TryGetValue($"{file} {top}", out var set) ? set : copies[$"{file} {top}"] = []).Add(id);
-                    else from(id, source);
-                }
-                var refs = new List<(string Path, int Id)>();
-                foreach (var prop in exp.GetProperties()) ModChecker.CollectStringRefs(prop, ExportInspector.Label(prop), refs);
-                foreach (var (prop, id) in refs) Use(id, $"{file} {exp.InstancedFullPath}.{prop}");
-                if (exp.ClassName is "Function" or "State" or "Class") ScriptIds(exp, file, id => Use(id, $"{file} {exp.InstancedFullPath} (script)"), notes);
-            }
+            notes.AddRange(scan.Notes);
         }
         foreach (var path in Directory.EnumerateFiles(dlc.Path, "*.m3cd", SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase))
         {
@@ -597,6 +589,57 @@ public static partial class StringsShown
                       + "objects (ForcedExport, a package the mod neither ships as a file nor loads at startup): the game uses the loaded original.");
         }
     }
+
+    private sealed record PackageScan(
+        string? TablePackage,
+        int SkippedLocal,
+        List<(int Id, string Source)> Entries,
+        Dictionary<string, HashSet<int>> Copies,
+        List<string> Notes);
+
+    private static PackageScan ScanPackage(string path, HashSet<string> tablePackages, HashSet<string> ownForced)
+    {
+        var file = Path.GetFileName(path);
+        var entries = new List<(int, string)>();
+        var copies = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
+        var pkgNotes = new List<string>();
+        var skippedLocal = 0;
+
+        if (TablePackage(Path.GetFileNameWithoutExtension(path), tablePackages) is { } package)
+        {
+            using var tlk = MEPackageHandler.UnsafePartialLoad(path, e => e.ClassName == "BioTlkFile");
+            foreach (var e in tlk.Exports.Where(e => e.ClassName == "BioTlkFile"))
+            {
+                foreach (var s in new ME1TalkFile(e).StringRefs) entries.Add((s.StringID, $"defined: {package}"));
+            }
+            return new PackageScan(package, 0, entries, copies, pkgNotes);
+        }
+
+        using var pcc = MEPackageHandler.UnsafePartialLoad(path, e => e.ClassName == "BioTlkFile" || !NoStrings.Contains(e.ClassName));
+        var local = pcc.Exports.Where(e => e.ClassName == "BioTlkFile").SelectMany(e => new ME1TalkFile(e).StringRefs.Select(s => s.StringID)).ToHashSet();
+        foreach (var exp in pcc.Exports.Where(e => !NoStrings.Contains(e.ClassName)))
+        {
+            // A ForcedExport under another package's name is a copy of that package's object (LE1CP's ModSettingsSubmenu, which
+            // a menu page needs to compile): the game uses the original once that package is loaded, so its ids are not the mod's.
+            var top = Top(exp);
+            var copy = exp.IsForcedExport && !ownForced.Contains(top);
+            void Use(int id, string source)
+            {
+                if (id <= 0) return;
+                if (local.Contains(id)) skippedLocal++;
+                else if (copy) (copies.TryGetValue($"{file} {top}", out var set) ? set : copies[$"{file} {top}"] = []).Add(id);
+                else entries.Add((id, source));
+            }
+            var refs = new List<(string Path, int Id)>();
+            foreach (var prop in exp.GetProperties()) ModChecker.CollectStringRefs(prop, ExportInspector.Label(prop), refs);
+            foreach (var (prop, id) in refs) Use(id, $"{file} {exp.InstancedFullPath}.{prop}");
+            if (exp.ClassName is "Function" or "State" or "Class") ScriptIds(exp, file, id => Use(id, $"{file} {exp.InstancedFullPath} (script)"), pkgNotes);
+        }
+        return new PackageScan(null, skippedLocal, entries, copies, pkgNotes);
+    }
+
+    /// <summary>Classes whose data holds no StringRef property: shared by <see cref="ModChecker"/>'s strings check.</summary>
+    internal static bool CanHoldStringRefs(string className) => !NoStrings.Contains(className);
 
     /// <summary>
     /// The packages whose ForcedExports are the mod's own: those it ships as files (&lt;Pkg&gt;.pcc), and the top-level packages

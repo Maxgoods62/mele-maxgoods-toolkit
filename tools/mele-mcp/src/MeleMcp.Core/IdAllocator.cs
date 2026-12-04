@@ -123,19 +123,87 @@ public static class IdAllocator
     }
 
     internal static List<Source> Collect(MEGame game, string kind, IReadOnlyList<string> extraDlcFolders, IReadOnlyList<string> packages, List<string> notes)
+        => CollectMany(game, [kind], extraDlcFolders, packages, notes)[kind];
+
+    private readonly record struct FileSig(string Path, long Length, long WriteTicks);
+
+    [Flags]
+    private enum ScanMask
     {
-        var sources = new List<Source>();
-        if (kind != "strref")
+        None = 0,
+        Plots = 1,
+        Quests = 2,
+        Conditionals = 4,
+        StrRefs = 8,
+    }
+
+    private sealed record StateMapData(
+        string FullPath,
+        string ObjectName,
+        HashSet<int> Events,
+        HashSet<int> Bools,
+        HashSet<int> Ints,
+        HashSet<int> Floats);
+
+    private sealed class PackageScanData
+    {
+        public ScanMask Mask;
+        public List<StateMapData> StateMaps = [];
+        public List<(string FullPath, HashSet<int> Quests)> QuestMaps = [];
+        public List<(string ClassPath, HashSet<int> Conditionals)> ConditionalClasses = [];
+        public int TlkCount;
+        public HashSet<int> StrRefs = [];
+    }
+
+    private sealed record CachedModPlotDb(
+        string SourceName,
+        HashSet<int> Bools,
+        HashSet<int> Ints,
+        HashSet<int> Floats,
+        HashSet<int> Conditionals,
+        HashSet<int> Transitions);
+
+    private const int MaxPackageCacheEntries = 512;
+    private const int MaxModDbCacheEntries = 128;
+
+    private static readonly object PkgCacheGate = new();
+    private static readonly Dictionary<FileSig, PackageScanData> PkgCache = [];
+
+    private static readonly object ModDbCacheGate = new();
+    private static readonly Dictionary<FileSig, CachedModPlotDb> ModDbCache = [];
+
+    private sealed record PackageTask(string Owner, string Path, string? Export, string Kind, bool Installed);
+
+    /// <summary>
+    /// Collects ID sources for multiple kinds in one pass: each ModPlotsLE1 JSON, AutoLoad.ini, base package
+    /// (BIOC_Materials, PlotManager, Startup_INT), and DLC package is read at most once and cached by file signature.
+    /// </summary>
+    internal static Dictionary<string, List<Source>> CollectMany(
+        MEGame game,
+        IReadOnlyList<string> kinds,
+        IReadOnlyList<string> extraDlcFolders,
+        IReadOnlyList<string> packages,
+        List<string> notes)
+    {
+        var distinctKinds = kinds.Distinct(StringComparer.OrdinalIgnoreCase).Select(k => k.ToLowerInvariant()).ToList();
+        var byKind = distinctKinds.ToDictionary(k => k, _ => new List<Source>(), StringComparer.OrdinalIgnoreCase);
+
+        if (distinctKinds.Any(k => k != "strref"))
         {
-            Add(sources, "LEX plot database (base game)", DatabaseIds(PlotDatabases.Le1PlotDatabase, kind));
+            foreach (var kind in distinctKinds.Where(k => k != "strref"))
+            {
+                Add(byKind[kind], "LEX plot database (base game)", DatabaseIds(PlotDatabases.Le1PlotDatabase, kind));
+            }
             var modDbFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LegendaryExplorer", "ModPlotsLE1");
             foreach (var json in Directory.Exists(modDbFolder) ? Directory.EnumerateFiles(modDbFolder, "*.json") : [])
             {
                 try
                 {
-                    var db = new ModPlotDatabase { Game = MEGame.LE1 };
-                    db.LoadPlotsFromFile(json);
-                    Add(sources, $"LEX mod plot database {db.ModRoot?.Label ?? Path.GetFileNameWithoutExtension(json)}", DatabaseIds(db, kind));
+                    var db = LoadModPlotDbCached(json);
+                    foreach (var kind in distinctKinds.Where(k => k != "strref"))
+                    {
+                        Add(byKind[kind], db.SourceName, CachedDbIds(db, kind));
+                    }
                 }
                 catch (Exception e)
                 {
@@ -144,25 +212,29 @@ public static class IdAllocator
             }
         }
 
-        // The base game's own maps and conditionals are loaded by the engine, not by Autoload.ini.
+        var tasks = new List<PackageTask>();
         var cooked = MEDirectories.GetCookedPath(game);
-        switch (kind)
+        foreach (var kind in distinctKinds)
         {
-            case "bool" or "int" or "float" or "transition" or "consequence":
-                foreach (var map in new[] { "PlotManagerAuto.StateTransitionMap", "PlotManagerAuto.ConsequenceMap" }.Where(m => MapMatches(m, kind)))
-                {
-                    AddPackage(sources, notes, "base game", Path.Combine(cooked, "BIOC_Materials.pcc"), map, kind);
-                }
-                break;
-            case "conditional":
-                AddPackage(sources, notes, "base game", GamePaths.ResolvePackage(game, "PlotManager.pcc"), "BioAutoConditionals", kind);
-                break;
-            case "quest":
-                AddPackage(sources, notes, "base game", Path.Combine(cooked, "BIOC_Materials.pcc"), "PlotManagerAuto.QuestMap", kind);
-                break;
-            case "strref":
-                AddPackage(sources, notes, "base game", Path.Combine(cooked, "Startup_INT.pcc"), null, kind);
-                break;
+            // The base game's own maps and conditionals are loaded by the engine, not by Autoload.ini.
+            switch (kind)
+            {
+                case "bool" or "int" or "float" or "transition" or "consequence":
+                    foreach (var map in new[] { "PlotManagerAuto.StateTransitionMap", "PlotManagerAuto.ConsequenceMap" }.Where(m => MapMatches(m, kind)))
+                    {
+                        tasks.Add(new PackageTask("base game", Path.Combine(cooked, "BIOC_Materials.pcc"), map, kind, true));
+                    }
+                    break;
+                case "conditional":
+                    tasks.Add(new PackageTask("base game", GamePaths.ResolvePackage(game, "PlotManager.pcc"), "BioAutoConditionals", kind, true));
+                    break;
+                case "quest":
+                    tasks.Add(new PackageTask("base game", Path.Combine(cooked, "BIOC_Materials.pcc"), "PlotManagerAuto.QuestMap", kind, true));
+                    break;
+                case "strref":
+                    tasks.Add(new PackageTask("base game", Path.Combine(cooked, "Startup_INT.pcc"), null, kind, true));
+                    break;
+            }
         }
 
         var folders = new List<(string Name, string Folder, string Ini, bool Installed)> { ("base game", cooked, Path.Combine(cooked, "Autoload.ini"), true) };
@@ -176,25 +248,321 @@ public static class IdAllocator
                 if (!Directory.Exists(folder)) notes.Add($"No folder {folder}.");
                 continue;
             }
-            foreach (var entry in ReadPackages(ini).Where(e => EntryMatches(e.Key, kind)))
+            var entries = ReadPackages(ini);
+            var pkgPaths = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in entries)
             {
-                var file = FindPackage(folder, entry.Package);
+                var matchedKinds = distinctKinds.Where(k => EntryMatches(entry.Key, k)).ToList();
+                if (matchedKinds.Count == 0) continue;
+                if (!pkgPaths.TryGetValue(entry.Package, out var file))
+                {
+                    pkgPaths[entry.Package] = file = FindPackage(folder, entry.Package);
+                }
                 if (file is null)
                 {
                     // Startup packages (the base game's GlobalTlk) are inside Startup_<LANG>.pcc, scanned above.
                     if (name != "base game") notes.Add($"{name}: {entry.Key} names {entry.Package}, but no {entry.Package}.pcc is in {folder}.");
                     continue;
                 }
-                AddPackage(sources, notes, name, file, kind == "strref" ? null : entry.Export, kind, installed);
+                foreach (var kind in matchedKinds)
+                {
+                    tasks.Add(new PackageTask(name, file, kind == "strref" ? null : entry.Export, kind, installed));
+                }
             }
         }
 
         foreach (var package in packages)
         {
             var path = GamePaths.ResolvePackage(game, package);
-            AddPackage(sources, notes, "extra package", path, null, kind, installed: false);
+            foreach (var kind in distinctKinds)
+            {
+                tasks.Add(new PackageTask("extra package", path, null, kind, false));
+            }
         }
-        return sources;
+
+        // Compute the combined ScanMask per unique existing package path and load any uncached data in parallel.
+        var maskByPath = new Dictionary<string, (string RawPath, ScanMask Mask)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var task in tasks)
+        {
+            if (!File.Exists(task.Path)) continue;
+            var canonical = GamePaths.Canonical(task.Path);
+            var mask = MaskFor(task.Kind);
+            maskByPath[canonical] = maskByPath.TryGetValue(canonical, out var existing)
+                ? (existing.RawPath, existing.Mask | mask)
+                : (task.Path, mask);
+        }
+
+        var loaded = new Dictionary<string, PackageScanData>(StringComparer.OrdinalIgnoreCase);
+        if (maskByPath.Count == 1)
+        {
+            var kv = maskByPath.First();
+            loaded[kv.Key] = LoadPackageScanCached(kv.Value.RawPath, kv.Value.Mask);
+        }
+        else if (maskByPath.Count > 1)
+        {
+            var items = maskByPath.ToList();
+            var results = new PackageScanData[items.Count];
+            Parallel.For(0, items.Count, i => results[i] = LoadPackageScanCached(items[i].Value.RawPath, items[i].Value.Mask));
+            for (var i = 0; i < items.Count; i++) loaded[items[i].Key] = results[i];
+        }
+
+        foreach (var task in tasks)
+        {
+            if (!File.Exists(task.Path))
+            {
+                notes.Add($"{task.Owner}: no file {task.Path}.");
+                continue;
+            }
+            var data = loaded[GamePaths.Canonical(task.Path)];
+            ApplyPackageTask(byKind[task.Kind], notes, task, data);
+        }
+
+        return byKind;
+    }
+
+    private static ScanMask MaskFor(string kind) => kind switch
+    {
+        "strref" => ScanMask.StrRefs,
+        "conditional" => ScanMask.Conditionals,
+        "quest" => ScanMask.Quests,
+        _ => ScanMask.Plots,
+    };
+
+    private static CachedModPlotDb LoadModPlotDbCached(string json)
+    {
+        var info = new FileInfo(json);
+        var sig = new FileSig(GamePaths.Canonical(json).ToUpperInvariant(), info.Length, info.LastWriteTimeUtc.Ticks);
+        lock (ModDbCacheGate)
+        {
+            if (ModDbCache.TryGetValue(sig, out var cached)) return cached;
+        }
+
+        var db = new ModPlotDatabase { Game = MEGame.LE1 };
+        db.LoadPlotsFromFile(json);
+        var built = new CachedModPlotDb(
+            $"LEX mod plot database {db.ModRoot?.Label ?? Path.GetFileNameWithoutExtension(json)}",
+            db.Bools.Keys.Where(i => i >= 0).ToHashSet(),
+            db.Ints.Keys.Where(i => i >= 0).ToHashSet(),
+            db.Floats.Keys.Where(i => i >= 0).ToHashSet(),
+            db.Conditionals.Keys.Where(i => i >= 0).ToHashSet(),
+            db.Transitions.Keys.Where(i => i >= 0).ToHashSet());
+
+        lock (ModDbCacheGate)
+        {
+            if (ModDbCache.Count >= MaxModDbCacheEntries) ModDbCache.Clear();
+            ModDbCache[sig] = built;
+        }
+        return built;
+    }
+
+    private static IEnumerable<int> CachedDbIds(CachedModPlotDb db, string kind) => kind switch
+    {
+        "bool" => db.Bools,
+        "int" => db.Ints,
+        "float" => db.Floats,
+        "conditional" => db.Conditionals,
+        "transition" => db.Transitions,
+        _ => [],
+    };
+
+    private static PackageScanData LoadPackageScanCached(string path, ScanMask needed)
+    {
+        var info = new FileInfo(path);
+        var sig = new FileSig(GamePaths.Canonical(path).ToUpperInvariant(), info.Length, info.LastWriteTimeUtc.Ticks);
+        PackageScanData? existing;
+        ScanMask missing;
+        lock (PkgCacheGate)
+        {
+            if (PkgCache.TryGetValue(sig, out existing) && (existing.Mask & needed) == needed)
+            {
+                return existing;
+            }
+            missing = existing is null ? needed : needed & ~existing.Mask;
+        }
+
+        var partial = ReadPackageScan(path, missing);
+        lock (PkgCacheGate)
+        {
+            if (!PkgCache.TryGetValue(sig, out var current))
+            {
+                if (PkgCache.Count >= MaxPackageCacheEntries) PkgCache.Clear();
+                PkgCache[sig] = partial;
+                return partial;
+            }
+            MergeScanData(current, partial);
+            return current;
+        }
+    }
+
+    private static PackageScanData ReadPackageScan(string path, ScanMask mask)
+    {
+        var wantPlots = (mask & ScanMask.Plots) != 0;
+        var wantQuests = (mask & ScanMask.Quests) != 0;
+        var wantConds = (mask & ScanMask.Conditionals) != 0;
+        var wantStrRefs = (mask & ScanMask.StrRefs) != 0;
+
+        bool Predicate(ExportEntry e) =>
+            (wantPlots && e.ClassName == "BioStateEventMap")
+            || (wantQuests && e.ClassName == "BioQuestMap")
+            || (wantStrRefs && e.ClassName == "BioTlkFile");
+
+        var data = new PackageScanData { Mask = mask };
+        using var pcc = MEPackageHandler.UnsafePartialLoad(path, Predicate);
+
+        if (wantConds)
+        {
+            var classesByUIndex = new Dictionary<int, (string FullPath, HashSet<int> Ids)>();
+            foreach (var e in pcc.Exports)
+            {
+                if (e.ClassName == "Class") classesByUIndex[e.UIndex] = (e.InstancedFullPath, []);
+            }
+            foreach (var e in pcc.Exports)
+            {
+                if (e.ClassName != "Function") continue;
+                if (!classesByUIndex.TryGetValue(e.idxLink, out var cls)) continue;
+                var n = e.ObjectName.Name;
+                if (n.Length > 1 && n[0] == 'F' && n[1..].All(char.IsAsciiDigit))
+                {
+                    cls.Ids.Add(int.Parse(n[1..]));
+                }
+            }
+            foreach (var (_, entry) in classesByUIndex)
+            {
+                if (entry.Ids.Count > 0) data.ConditionalClasses.Add((entry.FullPath, entry.Ids));
+            }
+        }
+
+        if (wantPlots)
+        {
+            foreach (var e in pcc.Exports.Where(x => x.ClassName == "BioStateEventMap"))
+            {
+                var bin = ObjectBinary.From<BioStateEventMap>(e);
+                var events = new HashSet<int>();
+                var bools = new HashSet<int>();
+                var ints = new HashSet<int>();
+                var floats = new HashSet<int>();
+                foreach (var ev in bin.StateEvents)
+                {
+                    if (ev.ID >= 0) events.Add(ev.ID);
+                    foreach (var el in ev.Elements)
+                    {
+                        switch (el)
+                        {
+                            case BioStateEventElementBool b:
+                                if (b.GlobalBool >= 0) bools.Add(b.GlobalBool);
+                                break;
+                            case BioStateEventElementSubstate s:
+                                if (s.GlobalBool >= 0) bools.Add(s.GlobalBool);
+                                if (s.ParentIndex >= 0) bools.Add(s.ParentIndex);
+                                foreach (var sib in s.SiblingIndices) if (sib >= 0) bools.Add(sib);
+                                break;
+                            case BioStateEventElementInt i:
+                                if (i.GlobalInt >= 0) ints.Add(i.GlobalInt);
+                                break;
+                            case BioStateEventElementFloat f:
+                                if (f.GlobalFloat >= 0) floats.Add(f.GlobalFloat);
+                                break;
+                        }
+                    }
+                }
+                data.StateMaps.Add(new StateMapData(e.InstancedFullPath, e.ObjectName.Instanced, events, bools, ints, floats));
+            }
+        }
+
+        if (wantQuests)
+        {
+            foreach (var e in pcc.Exports.Where(x => x.ClassName == "BioQuestMap"))
+            {
+                var qids = ObjectBinary.From<BioQuestMap>(e).Quests.Select(q => q.ID).Where(i => i >= 0).ToHashSet();
+                data.QuestMaps.Add((e.InstancedFullPath, qids));
+            }
+        }
+
+        if (wantStrRefs)
+        {
+            foreach (var e in pcc.Exports.Where(x => x.ClassName == "BioTlkFile"))
+            {
+                data.TlkCount++;
+                foreach (var r in new ME1TalkFile(e).StringRefs)
+                {
+                    if (r.StringID >= 0) data.StrRefs.Add(r.StringID);
+                }
+            }
+        }
+
+        return data;
+    }
+
+    private static void MergeScanData(PackageScanData target, PackageScanData added)
+    {
+        if ((added.Mask & ScanMask.Plots) != 0 && (target.Mask & ScanMask.Plots) == 0) target.StateMaps = added.StateMaps;
+        if ((added.Mask & ScanMask.Quests) != 0 && (target.Mask & ScanMask.Quests) == 0) target.QuestMaps = added.QuestMaps;
+        if ((added.Mask & ScanMask.Conditionals) != 0 && (target.Mask & ScanMask.Conditionals) == 0) target.ConditionalClasses = added.ConditionalClasses;
+        if ((added.Mask & ScanMask.StrRefs) != 0 && (target.Mask & ScanMask.StrRefs) == 0)
+        {
+            target.TlkCount = added.TlkCount;
+            target.StrRefs = added.StrRefs;
+        }
+        target.Mask |= added.Mask;
+    }
+
+    private static void ApplyPackageTask(List<Source> sources, List<string> notes, PackageTask task, PackageScanData data)
+    {
+        var file = Path.GetFileName(task.Path);
+        if (task.Kind == "conditional")
+        {
+            var matched = data.ConditionalClasses
+                .Where(c => task.Export is null || c.ClassPath.Equals(task.Export, StringComparison.OrdinalIgnoreCase))
+                .SelectMany(c => c.Conditionals);
+            Add(sources, $"{task.Owner}: {file} {task.Export ?? "classes"}", matched, task.Installed);
+            return;
+        }
+        if (task.Kind == "strref")
+        {
+            if (data.TlkCount == 0)
+            {
+                notes.Add($"{task.Owner}: {file} has no BioTlkFile export.");
+                return;
+            }
+            Add(sources, $"{task.Owner}: {file} ({data.TlkCount} BioTlkFile)", data.StrRefs, task.Installed);
+            return;
+        }
+        if (task.Kind == "quest")
+        {
+            var targets = data.QuestMaps
+                .Where(q => task.Export is null || q.FullPath.Equals(task.Export, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (targets.Count == 0)
+            {
+                notes.Add($"{task.Owner}: {file} has no BioQuestMap export.");
+                return;
+            }
+            foreach (var (fullPath, qids) in targets) Add(sources, $"{task.Owner}: {file} {fullPath}", qids, task.Installed);
+            return;
+        }
+
+        var maps = data.StateMaps
+            .Where(m => task.Export is null
+                ? MapMatches(m.ObjectName, task.Kind)
+                : m.FullPath.Equals(task.Export, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (maps.Count == 0)
+        {
+            notes.Add($"{task.Owner}: {file} has no {task.Export ?? "plot map"} export.");
+            return;
+        }
+        foreach (var map in maps)
+        {
+            var ids = task.Kind switch
+            {
+                "transition" or "consequence" => map.Events,
+                "bool" => map.Bools,
+                "int" => map.Ints,
+                "float" => map.Floats,
+                _ => [],
+            };
+            Add(sources, $"{task.Owner}: {file} {map.FullPath}", ids, task.Installed);
+        }
     }
 
     private static IEnumerable<int> DatabaseIds(PlotDatabaseBase db, string kind) => kind switch
@@ -207,78 +575,11 @@ public static class IdAllocator
         _ => [],
     };
 
-    /// <summary>
-    /// Adds the ids one package defines: plot map events or elements, conditional functions F&lt;id&gt; of a class,
-    /// or the strings of its BioTlkFile exports. <paramref name="export"/> null means every export of the right class.
-    /// </summary>
-    private static void AddPackage(List<Source> sources, List<string> notes, string owner, string path, string? export, string kind, bool installed = true)
-    {
-        if (!File.Exists(path))
-        {
-            notes.Add($"{owner}: no file {path}.");
-            return;
-        }
-        bool Wanted(ExportEntry e) => kind switch
-        {
-            "strref" => e.ClassName == "BioTlkFile",
-            "conditional" => false,
-            "quest" => e.ClassName == "BioQuestMap" && (export is null || e.InstancedFullPath.Equals(export, StringComparison.OrdinalIgnoreCase)),
-            _ => e.ClassName == "BioStateEventMap" && (export is null ? MapMatches(e.ObjectName.Instanced, kind)
-                                                                      : e.InstancedFullPath.Equals(export, StringComparison.OrdinalIgnoreCase)),
-        };
-
-        using var pcc = MEPackageHandler.UnsafePartialLoad(path, Wanted);
-        var file = Path.GetFileName(path);
-        if (kind == "conditional")
-        {
-            var classes = pcc.Exports.Where(e => e.ClassName == "Class"
-                                                 && (export is null || e.InstancedFullPath.Equals(export, StringComparison.OrdinalIgnoreCase))).ToList();
-            var functions = pcc.Exports.Where(e => e.ClassName == "Function" && classes.Any(c => c.UIndex == e.idxLink)).Select(e => e.ObjectName.Name);
-            Add(sources, $"{owner}: {file} {export ?? "classes"}",
-                functions.Where(n => n.Length > 1 && n[0] == 'F' && n[1..].All(char.IsAsciiDigit)).Select(n => int.Parse(n[1..])), installed);
-            return;
-        }
-
-        var targets = pcc.Exports.Where(Wanted).ToList();
-        if (targets.Count == 0)
-        {
-            notes.Add($"{owner}: {file} has no {(kind switch { "strref" => "BioTlkFile", "quest" => "BioQuestMap", _ => export ?? "plot map" })} export.");
-            return;
-        }
-        if (kind == "strref")
-        {
-            // Male/female copies and every language of a TLK set share ids: one source per file.
-            Add(sources, $"{owner}: {file} ({targets.Count} BioTlkFile)", targets.SelectMany(t => new ME1TalkFile(t).StringRefs.Select(r => r.StringID)), installed);
-            return;
-        }
-        foreach (var target in targets)
-        {
-            Add(sources, $"{owner}: {file} {target.InstancedFullPath}", kind == "quest"
-                ? ObjectBinary.From<BioQuestMap>(target).Quests.Select(q => q.ID)
-                : MapIds(ObjectBinary.From<BioStateEventMap>(target), kind), installed);
-        }
-    }
-
     private static void Add(List<Source> sources, string name, IEnumerable<int> ids, bool installed = true)
     {
         var set = ids.Where(i => i >= 0).ToHashSet();
         if (set.Count > 0) sources.Add(new Source(name, set, installed));
     }
-
-    private static IEnumerable<int> MapIds(BioStateEventMap map, string kind) => kind switch
-    {
-        "transition" or "consequence" => map.StateEvents.Select(e => e.ID),
-        _ => map.StateEvents.SelectMany(e => e.Elements).SelectMany(x => ElementIds(x, kind)),
-    };
-
-    private static IEnumerable<int> ElementIds(BioStateEventElement element, string kind) => (kind, element) switch
-    {
-        ("bool", BioStateEventElementBool b) => [b.GlobalBool],
-        ("bool", BioStateEventElementSubstate s) => [s.GlobalBool, s.ParentIndex, .. s.SiblingIndices],
-        ("int", BioStateEventElementInt i) => [i.GlobalInt],
-        ("float", BioStateEventElementFloat f) => [f.GlobalFloat],
-        _ => [],
-    };
 
     /// <summary>Transitions live in StateTransitionMaps, consequences in ConsequenceMaps; variables are written by both.</summary>
     private static bool MapMatches(string mapName, string kind) => kind switch

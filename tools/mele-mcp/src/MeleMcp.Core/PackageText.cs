@@ -54,11 +54,21 @@ public static class PackageText
     public static PackageTextResult Dump(MEGame game, string fileOrPath, string? className, string? pathContains, string? outPath,
         bool uIndexComments, bool roundTrip, int maxChars)
     {
+        if (!roundTrip)
+        {
+            return ScriptLibCache.WithReadOnlyLib(game, fileOrPath, entry =>
+                DumpCore(entry.Package, entry.Lib, entry.Usop, entry.EnsureExportWithArchetypesLoaded, className, pathContains, outPath, uIndexComments, roundTrip: false, maxChars));
+        }
         using var pcc = PackageInspector.Open(game, fileOrPath);
         using var cache = new PackageCache();
         var usop = new UnrealScriptOptionsPackage { Cache = cache };
         using var lib = InitializedLib(pcc, usop);
+        return DumpCore(pcc, lib, usop, null, className, pathContains, outPath, uIndexComments, roundTrip: true, maxChars);
+    }
 
+    private static PackageTextResult DumpCore(IMEPackage pcc, FileLib lib, UnrealScriptOptionsPackage usop, Action<ExportEntry>? ensureLoaded,
+        string? className, string? pathContains, string? outPath, bool uIndexComments, bool roundTrip, int maxChars)
+    {
         int scriptExports = 0, classDefaults = 0;
         var skipped = new List<SkippedExport>();
         var binary = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -86,6 +96,7 @@ public static class PackageText
                 continue;
             }
 
+            ensureLoaded?.Invoke(export);
             var (text, error) = Decompile(export, lib, usop);
             if (text is null)
             {
@@ -114,7 +125,7 @@ public static class PackageText
                 + "Pass outPath to write it to a file, narrow it with className or pathContains, or raise maxChars.", all.Length, written.Count, maxChars));
         }
 
-        var check = roundTrip ? RoundTrip(pcc, written, all, usop) : null;
+        var check = roundTrip ? RoundTrip(pcc, lib, written, all, usop) : null;
         var fullOut = outPath is null ? null : Write(outPath, fileName, all);
 
         return new PackageTextResult(
@@ -166,7 +177,7 @@ public static class PackageText
     /// Compiles the text into the open package (never saved: it was loaded from disk for this call only), then decompiles each
     /// written export again. Proves the text alone rebuilds those exports' properties, which a future text_to_pkg relies on.
     /// </summary>
-    private static TextRoundTrip RoundTrip(IMEPackage pcc, List<(ExportEntry Export, string Text)> written, string all, UnrealScriptOptionsPackage usop)
+    private static TextRoundTrip RoundTrip(IMEPackage pcc, FileLib lib, List<(ExportEntry Export, string Text)> written, string all, UnrealScriptOptionsPackage usop)
     {
         var before = written.Select(w => PropertyBytes(w.Export)).ToList();
         // Empty first, so an export the compile skips reads as changed instead of keeping its old properties.
@@ -179,7 +190,10 @@ public static class PackageText
             return new TextRoundTrip(false, errors.Count > 0 ? errors : ["compile failed without an error message"], 0, [], false, 0, []);
         }
 
-        using var lib = InitializedLib(pcc, usop);
+        if (!lib.ReInitializeFile(usop))
+        {
+            throw new InvalidOperationException("Script symbols failed to load: " + string.Join("; ", lib.InitializationLog.Content.Take(5)));
+        }
         var changed = new List<string>();
         var bytesDiffer = new List<string>();
         for (var i = 0; i < written.Count; i++)

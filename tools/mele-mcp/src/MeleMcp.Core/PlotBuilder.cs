@@ -160,7 +160,7 @@ public static partial class PlotBuilder
                 {
                     var language = LanguageOfFile(Path.GetFileNameWithoutExtension(globalPath));
                     var edit = TalkFiles.Set(game, globalPath, StringsFor(spec.Strings, language, spec.DefaultLanguage), null);
-                    Wrote(edit.Path, edit.BackupPath);
+                    if (edit.BackupPath is not null) Wrote(edit.Path, edit.BackupPath);
                     tlkFiles.Add($"{Path.GetFileName(globalPath)} ({language})");
                 }
             }

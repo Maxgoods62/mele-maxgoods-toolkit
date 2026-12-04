@@ -22,15 +22,17 @@ public static class TalkTools
         [Description("Game: LE1, LE2 or LE3.")] string game,
         [Description(PackageDescription)] string package,
         [Description("String id to look up. Omit to list.")] int? id = null,
+        [Description("Multiple string ids to look up in one call.")] int[]? ids = null,
         [Description("Case-insensitive text filter.")] string? textContains = null,
         [Description("LE1: one BioTlkFile export (UIndex or path). Default: all of them.")] string? export = null,
+        [Description("LE1: several BioTlkFile exports (UIndex or path), mutually exclusive with export.")] string[]? exports = null,
         [Description("Maximum strings per file.")] int limit = 50)
         => ToolErrors.Run<object>(() =>
         {
             var parsed = PackageTools.ParseGame(game);
-            if (parsed.IsGame1()) return TalkFiles.Get(parsed, package, export, id, textContains, limit);
-            if (export is not null) throw new ArgumentException(".tlk files have no exports: leave export out.");
-            return TalkTables.Get(parsed, package, id, textContains, limit);
+            if (parsed.IsGame1()) return TalkFiles.Get(parsed, package, export, id, textContains, limit, exports, ids);
+            if (export is not null || exports is { Length: > 0 }) throw new ArgumentException(".tlk files have no exports: leave export and exports out.");
+            return TalkTables.Get(parsed, package, id, textContains, limit, ids);
         });
 
     [McpServerTool(Name = "strings_shown", ReadOnly = true),
@@ -124,8 +126,9 @@ public static class TalkTools
         [Description("Node to copy, E<n> or R<n> as conv_read prints them. Pick one whose length and gestures fit the new line.")] string template,
         [Description("String id of the new line's text (subtitle, VO track and FaceFX name).")] int strRef,
         [Description("Line duration in seconds (InterpData length). Default: the template's.")] float? length = null,
-        [Description("Keep the template's plot condition and transition.")] bool keepPlot = false)
-        => ToolErrors.Run(() => ConversationEditor.AddNode(PackageTools.ParseGame(game), package, export, template, strRef, length, keepPlot));
+        [Description("Keep the template's plot condition and transition.")] bool keepPlot = false,
+        [Description("Back up the package before saving (default true; false still refuses files in the game install).")] bool backup = true)
+        => ToolErrors.Run(() => ConversationEditor.AddNode(PackageTools.ParseGame(game), package, export, template, strRef, length, keepPlot, backup));
 
     [McpServerTool(Name = "conv_link", Destructive = true),
      Description("Adds or removes one LE1 conversation link: from 'start' to E<n> (starting list), E<n> to R<n> (wheel choice with "
@@ -139,8 +142,9 @@ public static class TalkTools
         [Description("E<n> or R<n>.")] string to,
         [Description("E → R only: wheel text strref.")] int? paraphrase = null,
         [Description("E → R only: wheel slot category: DEFAULT, AGREE, DISAGREE, FRIENDLY, HOSTILE, INVESTIGATE...")] string? category = null,
-        [Description("Remove the link instead.")] bool remove = false)
-        => ToolErrors.Run(() => ConversationEditor.Link(PackageTools.ParseGame(game), package, export, from, to, paraphrase, category, remove));
+        [Description("Remove the link instead.")] bool remove = false,
+        [Description("Back up the package before saving (default true; false still refuses files in the game install).")] bool backup = true)
+        => ToolErrors.Run(() => ConversationEditor.Link(PackageTools.ParseGame(game), package, export, from, to, paraphrase, category, remove, backup));
 
     [McpServerTool(Name = "conv_build", Destructive = true),
      Description("Builds an LE1 conversation from a YAML file. A missing conversation is copied from the file's 'from' template (with "
@@ -199,12 +203,14 @@ public static class TalkTools
         [Description("LE1: package with BioTlkFile exports, e.g. the mod's DLC_MOD_<Name>_GlobalTlk_FR.pcc or a conversation's _LOC_ file. File name or full path. "
                      + "LE2/LE3: full path of the mod's <module>_<LANG>.tlk: <folder>_FRA.tlk for LE3, DLC_<n>_FRA.tlk for LE2, n from its BIOEngine.ini [Engine.DLCModules].")] string package,
         [Description("Strings to write: each has id and text; LE2/LE3 also take female, the text for a female Shepard.")] TlkString[] strings,
-        [Description("LE1: one BioTlkFile export (UIndex or path). Default: all of them.")] string? export = null)
+        [Description("LE1: one BioTlkFile export (UIndex or path). Default: all of them.")] string? export = null,
+        [Description("LE1: several BioTlkFile exports (UIndex or path), mutually exclusive with export.")] string[]? exports = null,
+        [Description("Back up the file before saving (default true; false still refuses files in the game install).")] bool backup = true)
         => ToolErrors.Run<object>(() =>
         {
             var parsed = PackageTools.ParseGame(game);
-            if (parsed.IsGame1()) return TalkFiles.Set(parsed, package, strings, export);
-            if (export is not null) throw new ArgumentException(".tlk files have no exports: leave export out.");
-            return TalkTables.Set(parsed, package, strings);
+            if (parsed.IsGame1()) return TalkFiles.Set(parsed, package, strings, export, exports, backup);
+            if (export is not null || exports is { Length: > 0 }) throw new ArgumentException(".tlk files have no exports: leave export and exports out.");
+            return TalkTables.Set(parsed, package, strings, backup);
         });
 }

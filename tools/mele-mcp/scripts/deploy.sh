@@ -36,7 +36,7 @@ linked_worktree() {
 quiet_dotnet() {
     local log errors
     log="$(mktemp)"
-    if "$DOTNET" "$@" > "$log" 2>&1; then rm -f "$log"; return 0; fi
+    if "$DOTNET" "$@" < /dev/null > "$log" 2>&1; then rm -f "$log"; return 0; fi
     errors="$(tr -d '\r' < "$log" | grep -E ' error ' | sort -u || true)"
     if [[ -n "$errors" ]]; then echo "$errors"; else echo "dotnet $1 failed:"; tr -d '\r' < "$log" | tail -n 20; fi
     rm -f "$log"
@@ -68,11 +68,11 @@ cd "$ROOT"
 quiet_dotnet build src/MeleMcp/MeleMcp.csproj -c Release -nologo -v q \
     || die "the build failed: no server was stopped, and $OUT is as it was"
 
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$HERE/stop-server.ps1")" \
-    -OutDir "$OUT" | tr -d '\r'
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$(wslpath -w "$HERE/stop-server.ps1")" \
+    -OutDir "$OUT" < /dev/null | tr -d '\r'
 
-# The publish reuses the build above, so it mostly copies files. From here the servers of $OUT are stopped.
-quiet_dotnet publish src/MeleMcp/MeleMcp.csproj -c Release -nologo -v q -o "$OUT" \
+# The publish reuses the build above (--no-build), so it only copies files. From here the servers of $OUT are stopped.
+quiet_dotnet publish src/MeleMcp/MeleMcp.csproj -c Release --no-build -nologo -v q -o "$OUT" \
     || die "the publish failed after the servers of $OUT were stopped: fix the error and run deploy.sh again"
 echo "published $WHAT to $OUT"
 

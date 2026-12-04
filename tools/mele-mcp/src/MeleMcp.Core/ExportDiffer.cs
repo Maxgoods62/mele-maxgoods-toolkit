@@ -26,10 +26,12 @@ public static class ExportDiffer
     public static ExportDiff Diff(MEGame game, string package, string export, string vsPackage, string? vsExport,
                                   bool children, IReadOnlyCollection<string> ignore, int limit)
     {
-        using var ours = PackageInspector.Open(game, package);
-        using var theirs = PackageInspector.Open(game, vsPackage);
+        using var ours = PackageInspector.OpenLazy(game, package);
+        using var theirs = PackageInspector.OpenLazy(game, vsPackage);
         var a = ExportInspector.Resolve(ours, export);
         var b = ExportInspector.Resolve(theirs, string.IsNullOrWhiteSpace(vsExport) ? a.InstancedFullPath : vsExport);
+        LoadForDiff(ours, a, children);
+        LoadForDiff(theirs, b, children);
 
         var left = Flatten(a, children, ignore);
         var right = Flatten(b, children, ignore);
@@ -49,6 +51,18 @@ public static class ExportDiffer
         return new ExportDiff($"{ours.FilePath} #{a.UIndex} {a.ClassName} {a.InstancedFullPath}",
                               $"{theirs.FilePath} #{b.UIndex} {b.ClassName} {b.InstancedFullPath}",
                               same, differences.Count, differences.Take(Math.Max(1, limit)).ToList());
+    }
+
+    private static void LoadForDiff(ILazyLoadPackage pcc, ExportEntry root, bool children)
+    {
+        var loaded = new HashSet<int>();
+        PackageInspector.LoadTypeSchema(pcc, loaded);
+        if (loaded.Add(root.UIndex)) pcc.LoadExport(root);
+        if (!children) return;
+        foreach (var child in pcc.Exports.Where(e => e.idxLink == root.UIndex))
+        {
+            if (loaded.Add(child.UIndex)) pcc.LoadExport(child);
+        }
     }
 
     /// <summary>The export's header, properties and (optionally) subobjects as path → value, in file order.</summary>

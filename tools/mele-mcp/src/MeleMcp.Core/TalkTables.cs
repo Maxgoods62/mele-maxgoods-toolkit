@@ -59,10 +59,16 @@ public static class TalkTables
         return Languages.Contains(lang) ? lang : throw new ArgumentException($"Unknown language '{language}'. Use {string.Join(", ", Languages)}.");
     }
 
+    private readonly record struct LoadCacheKey(MEGame Game, string Language, long Signature);
+
+    private static readonly object LoadCacheGate = new();
+    private static readonly Dictionary<LoadCacheKey, (Dictionary<int, string> Male, Dictionary<int, string> Female)> LoadCache = [];
+
     /// <summary>
     /// Text of every string id for a language: base game, then each enabled DLC by ascending mount, so the highest mount wins an id
     /// they share. Male is the main table, as in LEC; Female holds only the ids whose female text differs from it. A negative id with
     /// no text marks a line cooked out of the base game (its positive id with the top bit set): it reads as an empty line.
+    /// Cached per (game, language, file-set signature) so repeated reads in a persistent server avoid re-decoding every .tlk.
     /// </summary>
     internal static (Dictionary<int, string> Male, Dictionary<int, string> Female) Load(MEGame game, string language)
     {
@@ -72,14 +78,59 @@ public static class TalkTables
         var first = Path.Combine(cooked, $"{BaseModules[0]}_{lang}.tlk");
         if (!File.Exists(first)) throw new FileNotFoundException($"{game} has no {first}.");
 
-        var male = new Dictionary<int, string>();
-        var female = new Dictionary<int, string>();
-        foreach (var module in BaseModules) Read(Path.Combine(cooked, $"{module}_{lang}.tlk"), male, female);
+        var paths = new List<string>();
+        foreach (var module in BaseModules)
+        {
+            var p = Path.Combine(cooked, $"{module}_{lang}.tlk");
+            if (File.Exists(p)) paths.Add(p);
+        }
         foreach (var dlc in EnabledDlc(game))
         {
-            foreach (var module in Modules(game, dlc)) Read(Path.Combine(dlc, game.CookedDirName(), $"{module}_{lang}.tlk"), male, female);
+            foreach (var module in Modules(game, dlc))
+            {
+                var p = Path.Combine(dlc, game.CookedDirName(), $"{module}_{lang}.tlk");
+                if (File.Exists(p)) paths.Add(p);
+            }
         }
-        return (male, female);
+
+        var sig = FilesSignature(paths);
+        var key = new LoadCacheKey(game, lang, sig);
+        lock (LoadCacheGate)
+        {
+            if (LoadCache.TryGetValue(key, out var cached))
+            {
+                return (new Dictionary<int, string>(cached.Male), new Dictionary<int, string>(cached.Female));
+            }
+        }
+
+        var male = new Dictionary<int, string>();
+        var female = new Dictionary<int, string>();
+        foreach (var path in paths) Read(path, male, female);
+
+        lock (LoadCacheGate)
+        {
+            if (LoadCache.Count >= 32) LoadCache.Clear();
+            LoadCache[key] = (male, female);
+        }
+        return (new Dictionary<int, string>(male), new Dictionary<int, string>(female));
+    }
+
+    private static long FilesSignature(List<string> paths)
+    {
+        var hash = new HashCode();
+        hash.Add(paths.Count);
+        foreach (var path in paths)
+        {
+            var info = new FileInfo(path);
+            hash.Add(path, StringComparer.OrdinalIgnoreCase);
+            hash.Add(info.Exists);
+            if (info.Exists)
+            {
+                hash.Add(info.Length);
+                hash.Add(info.LastWriteTimeUtc.Ticks);
+            }
+        }
+        return hash.ToHashCode();
     }
 
     private static void Read(string path, Dictionary<int, string> male, Dictionary<int, string> female)
@@ -119,7 +170,7 @@ public static class TalkTables
         return string.IsNullOrWhiteSpace(number) ? [] : [$"DLC_{number.Trim()}"];
     }
 
-    public static TlkTableStrings Get(MEGame game, string fileOrPath, int? id, string? textContains, int limit)
+    public static TlkTableStrings Get(MEGame game, string fileOrPath, int? id, string? textContains, int limit, IReadOnlyList<int>? ids = null)
     {
         LecHost.EnsureInitialized();
         var path = Resolve(game, fileOrPath);
@@ -130,16 +181,24 @@ public static class TalkTables
             if (s.Data is not null) female[s.StringID] = s.Data;
         }
 
-        var strings = tlk.StringRefs.Take(tlk.MaleEntryCount)
-            .Where(s => s.Data is not null)
-            .Select(s => new TlkString(s.StringID, s.Data, female.GetValueOrDefault(s.StringID)))
-            .ToList();
-        var matches = strings
-            .Where(s => (id is null || s.Id == id)
-                        && (textContains is null || s.Text.Contains(textContains, StringComparison.OrdinalIgnoreCase)
-                                                 || (s.Female?.Contains(textContains, StringComparison.OrdinalIgnoreCase) ?? false)))
-            .ToList();
-        return new TlkTableStrings(path, game.ToString(), strings.Count, tlk.FemaleEntryCount, matches.Count, matches.Take(limit).ToList());
+        var idSet = TalkFiles.BuildIdSet(id, ids);
+        var stringCount = 0;
+        var matches = new List<TlkString>();
+        foreach (var s in tlk.StringRefs.Take(tlk.MaleEntryCount))
+        {
+            if (s.Data is null) continue;
+            stringCount++;
+            if (idSet is not null && !idSet.Contains(s.StringID)) continue;
+            var fem = female.GetValueOrDefault(s.StringID);
+            if (textContains is not null
+                && !s.Data.Contains(textContains, StringComparison.OrdinalIgnoreCase)
+                && !(fem?.Contains(textContains, StringComparison.OrdinalIgnoreCase) ?? false))
+            {
+                continue;
+            }
+            matches.Add(new TlkString(s.StringID, s.Data, fem));
+        }
+        return new TlkTableStrings(path, game.ToString(), stringCount, tlk.FemaleEntryCount, matches.Count, matches.Take(limit).ToList());
     }
 
     /// <summary>
@@ -147,7 +206,7 @@ public static class TalkTables
     /// both, as LEC's ReplaceString does; with it, the second entry of an id is the female one, as in LEC's AddString. Leaves the file
     /// as it is when every string already has its text (re-encoding builds a new Huffman tree).
     /// </summary>
-    public static TlkTableEdit Set(MEGame game, string path, IReadOnlyList<TlkString> strings)
+    public static TlkTableEdit Set(MEGame game, string path, IReadOnlyList<TlkString> strings, bool backup = true)
     {
         LecHost.EnsureInitialized();
         if (strings.Count == 0) throw new ArgumentException("No strings given.");
@@ -181,10 +240,10 @@ public static class TalkTables
         var count = refs.Where(r => r.Data is not null).Select(r => r.StringID).Distinct().Count();
         if (!created && !changed) return new TlkTableEdit(full, false, count, changes, NameNotes(game, full), null);
 
-        var backup = created ? null : PackageWriter.Backup(full);
+        var backupPath = created || !backup ? null : PackageWriter.Backup(full);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         AtomicFile.Write(full, temporary => HuffmanCompression.SaveToTlkFile(temporary, refs));
-        return new TlkTableEdit(full, created, count, changes, NameNotes(game, full), backup);
+        return new TlkTableEdit(full, created, count, changes, NameNotes(game, full), backupPath);
     }
 
     /// <summary>The header strings of a new file, in the file's language; the name must end in one, as the game looks it up by that suffix.</summary>

@@ -47,25 +47,38 @@ public sealed record CodexMapInfo(ExportRow Map, int SectionCount, int PageCount
 public static class QuestMaps
 {
     /// <summary>A <see cref="QuestMapInfo"/>, or a <see cref="CodexMapInfo"/> when <paramref name="export"/> is an LE2/LE3 BioCodexMap.</summary>
-    public static object Get(MEGame game, string fileOrPath, string export, int? questId, int? touches, string language, int limit)
+    public static object Get(
+        MEGame game,
+        string fileOrPath,
+        string export,
+        int? questId,
+        int? touches,
+        string language,
+        int limit,
+        IReadOnlyList<int>? questIds = null,
+        bool resolveStrings = true)
     {
-        using var pcc = PackageInspector.Open(game, fileOrPath);
+        using var pcc = PackageInspector.OpenPartial(game, fileOrPath, e => e.ClassName is "BioQuestMap" or "BioCodexMap");
         var map = ExportInspector.Resolve(pcc, export);
-        if (map.ClassName == "BioCodexMap" && !game.IsGame1()) return Codex(game, map, questId, language, limit);
+        var idSet = TalkFiles.BuildIdSet(questId, questIds);
+        if (map.ClassName == "BioCodexMap" && !game.IsGame1()) return Codex(game, map, idSet, language, limit, resolveStrings);
         if (map.ClassName != "BioQuestMap") throw new ArgumentException($"#{map.UIndex} is a {map.ClassName}, not a BioQuestMap.");
 
         var bin = ObjectBinary.From<BioQuestMap>(map);
-        var strings = game.IsGame1() ? GlobalStrings.Load(game, language) : TalkTables.Load(game, language).Male;
-        string? Text(int id) => strings.GetValueOrDefault(id);
+        Dictionary<int, string>? strings = resolveStrings
+            ? (game.IsGame1() ? GlobalStrings.Load(game, language) : TalkTables.Load(game, language).Male)
+            : null;
+        string? Text(int id) => strings?.GetValueOrDefault(id);
 
         var evals = new[] { ("bool", bin.TaskEvals), ("int", bin.IntTaskEvals), ("float", bin.FloatTaskEvals) }
             .SelectMany(t => t.Item2.SelectMany(list => list.TaskEvals.Select(e =>
                 new TaskEvalInfo(t.Item1, list.ID, list.InstanceVersion, e.InstanceVersion, e.Quest, e.Task, e.Conditional, e.State))))
-            .Where(e => (questId is null || e.Quest == questId) && (touches is null || e.Id == touches))
+            .Where(e => (idSet is null || idSet.Contains(e.Quest)) && (touches is null || e.Id == touches))
             .ToList();
 
+        HashSet<int>? evalQuests = touches is null ? null : evals.Select(e => e.Quest).ToHashSet();
         var quests = bin.Quests
-            .Where(q => (questId is null || q.ID == questId) && (touches is null || evals.Any(e => e.Quest == q.ID)))
+            .Where(q => (idSet is null || idSet.Contains(q.ID)) && (evalQuests is null || evalQuests.Contains(q.ID)))
             .Take(limit)
             .Select(q => Info(q, Text))
             .ToList();
@@ -75,16 +88,16 @@ public static class QuestMaps
             quests, evals.Take(limit * 4).ToList());
     }
 
-    private static CodexMapInfo Codex(MEGame game, ExportEntry map, int? id, string language, int limit)
+    private static CodexMapInfo Codex(MEGame game, ExportEntry map, HashSet<int>? idSet, string language, int limit, bool resolveStrings)
     {
         var bin = ObjectBinary.From<BioCodexMap>(map);
-        var strings = TalkTables.Load(game, language).Male;
-        string? Text(int strRef) => strings.GetValueOrDefault(strRef);
+        Dictionary<int, string>? strings = resolveStrings ? TalkTables.Load(game, language).Male : null;
+        string? Text(int strRef) => strings?.GetValueOrDefault(strRef);
 
-        var sections = bin.Sections.Where(s => id is null || s.ID == id)
+        var sections = bin.Sections.Where(s => idSet is null || idSet.Contains(s.ID))
             .Select(s => new CodexSectionInfo(s.ID, s.InstanceVersion, s.IsPrimary, s.Title, Text(s.Title), s.Description, Text(s.Description), s.TextureIndex, s.Priority, s.CodexSound))
             .ToList();
-        var pages = bin.Pages.Where(p => id is null || p.ID == id)
+        var pages = bin.Pages.Where(p => idSet is null || idSet.Contains(p.ID))
             .Select(p => new CodexPageInfo(p.ID, p.InstanceVersion, p.Section, p.Title, Text(p.Title), p.Description, Text(p.Description), p.TextureIndex, p.Priority, p.CodexSound, p.CodexSoundString))
             .ToList();
         return new CodexMapInfo(ExportInspector.Row(map), bin.Sections.Count, bin.Pages.Count, sections.Take(limit).ToList(), pages.Take(limit).ToList());

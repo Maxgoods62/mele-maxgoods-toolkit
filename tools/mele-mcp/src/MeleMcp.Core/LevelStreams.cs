@@ -78,10 +78,10 @@ internal static class LevelStreams
         var volume = pcc.FindExport($"{LevelPath}.{volumeName}");
         if (volume is null)
         {
-            using var source = PackageInspector.Open(game, spec.Package);
+            var source = OpenCached(game, spec.Package, cache);
             var original = Resolve(source, spec.Volume, spec.Line);
             if (original.ClassName != "BioTriggerStream") throw new ArgumentException($"line {spec.Line}: {original.InstancedFullPath} is a {original.ClassName}, not a BioTriggerStream.");
-            volume = Import(pcc, level, original);
+            volume = Import(pcc, level, original, cache);
             changes.Add($"stream volume (copy of {spec.Package} {original.ObjectName.Instanced})");
             // A changed 'volume': the copy an earlier build made would go on showing its levels beside this one, in its own room.
             foreach (var old in builtVolumes)
@@ -233,7 +233,7 @@ internal static class LevelStreams
     /// the dynamic channels only, which light pawns and not the walls. A level that shows the map's _LAY file but not its
     /// _DSG (scripts, enemies) has none. Returns the copy, found or made (its lights' vanilla: entries go into it next).
     /// </summary>
-    internal static ExportEntry SetLight(MEGame game, IMEPackage pcc, ExportEntry level, string package, string actor, int line, List<string> changes)
+    internal static ExportEntry SetLight(MEGame game, IMEPackage pcc, ExportEntry level, string package, string actor, int line, PackageCache cache, List<string> changes)
     {
         // Found again by its name: an import keeps the source's.
         var name = CopyName(actor);
@@ -242,10 +242,10 @@ internal static class LevelStreams
             if (!existing.ClassName.Contains("Light")) throw new ArgumentException($"line {line}: the level's {existing.InstancedFullPath} is a {existing.ClassName}, not a light.");
             return existing;
         }
-        using var source = PackageInspector.Open(game, package);
+        var source = OpenCached(game, package, cache);
         var original = Resolve(source, actor, line);
         if (!original.ClassName.Contains("Light")) throw new ArgumentException($"line {line}: {original.InstancedFullPath} is a {original.ClassName}, not a light.");
-        var copy = Import(pcc, level, original);
+        var copy = Import(pcc, level, original, cache);
         changes.Add($"lights (copy of {package} {original.ObjectName.Instanced})");
         return copy;
     }
@@ -254,11 +254,22 @@ internal static class LevelStreams
     internal static string CopyName(string actor) => actor.Contains('.') ? actor[(actor.LastIndexOf('.') + 1)..] : actor;
 
     /// <summary>The DefaultPostProcessSettings of another level's BioWorldInfo: its color grading, bloom and depth of field.</summary>
-    internal static void SetPostProcess(MEGame game, IMEPackage pcc, ExportEntry level, string package, int line, List<string> changes)
+    internal static void SetPostProcess(MEGame game, IMEPackage pcc, ExportEntry level, string package, int line, PackageCache cache, List<string> changes)
     {
-        using var source = PackageInspector.Open(game, package);
-        var sourceInfo = source.Exports.FirstOrDefault(e => e.ClassName == "BioWorldInfo") ?? throw new ArgumentException($"line {line}: {package} has no BioWorldInfo.");
-        var settings = sourceInfo.GetProperty<StructProperty>("DefaultPostProcessSettings") ?? throw new ArgumentException($"line {line}: {package}'s BioWorldInfo has no DefaultPostProcessSettings.");
+        var path = GamePaths.ResolvePackage(game, package);
+        StructProperty settings;
+        if (cache.TryGetCachedPackage(path, openIfNotInCache: false, out var cached))
+        {
+            if (cached.Game != game) throw new ArgumentException($"'{package}' is a {cached.Game} package, not {game}.");
+            var sourceInfo = cached.Exports.FirstOrDefault(e => e.ClassName == "BioWorldInfo") ?? throw new ArgumentException($"line {line}: {package} has no BioWorldInfo.");
+            settings = sourceInfo.GetProperty<StructProperty>("DefaultPostProcessSettings") ?? throw new ArgumentException($"line {line}: {package}'s BioWorldInfo has no DefaultPostProcessSettings.");
+        }
+        else
+        {
+            using var source = PackageInspector.OpenPartial(game, path, e => e.ClassName == "BioWorldInfo");
+            var sourceInfo = source.Exports.FirstOrDefault(e => e.ClassName == "BioWorldInfo") ?? throw new ArgumentException($"line {line}: {package} has no BioWorldInfo.");
+            settings = sourceInfo.GetProperty<StructProperty>("DefaultPostProcessSettings") ?? throw new ArgumentException($"line {line}: {package}'s BioWorldInfo has no DefaultPostProcessSettings.");
+        }
         var worldInfo = WorldInfo(pcc, level);
         var props = worldInfo.GetProperties();
         props.AddOrReplaceProp(settings);
@@ -266,13 +277,14 @@ internal static class LevelStreams
     }
 
     /// <summary>A start point found by tag, else imported from the template; on the level's navigation list, as cooked levels have them.</summary>
-    internal static void SetStartPoint(MEGame game, IMEPackage pcc, ExportEntry level, StartPoint start, (string Package, string Actor)? template, List<string> changes)
+    internal static void SetStartPoint(MEGame game, IMEPackage pcc, ExportEntry level, StartPoint start, (string Package, string Actor)? template, PackageCache cache, List<string> changes)
     {
         var point = pcc.Exports.FirstOrDefault(e => e.Parent == level && e.ClassName == "BioStartPoint"
                                                     && e.GetProperty<NameProperty>("Tag")?.Value.Instanced.Equals(start.Tag, StringComparison.OrdinalIgnoreCase) == true);
         if (point is null)
         {
             var (package, actor) = template ?? throw new ArgumentException($"line {start.Line}: the level has no start point '{start.Tag}'; give a top-level 'startPointTemplate'.");
+            // Fresh open because we strip navigation properties and rename original in memory before importing.
             using var source = PackageInspector.Open(game, package);
             var original = Resolve(source, actor, start.Line);
             if (original.ClassName != "BioStartPoint") throw new ArgumentException($"line {start.Line}: {original.InstancedFullPath} is a {original.ClassName}, not a BioStartPoint.");
@@ -284,7 +296,7 @@ internal static class LevelStreams
             originalProps.RemoveNamedProperty("bHasCrossLevelPaths");
             original.WriteProperties(originalProps);
             original.ObjectName = pcc.GetNextIndexedName("BioStartPoint");
-            point = Import(pcc, level, original);
+            point = Import(pcc, level, original, cache);
             changes.Add($"start point {start.Tag} added");
         }
 
@@ -298,6 +310,14 @@ internal static class LevelStreams
         if (Write(point, props)) changes.Add($"start point {start.Tag}");
 
         if (AddToNavigationList(pcc, level, point)) changes.Add($"start point {start.Tag} on the navigation list");
+    }
+
+    private static IMEPackage OpenCached(MEGame game, string package, PackageCache cache)
+    {
+        var path = GamePaths.ResolvePackage(game, package);
+        var pcc = cache.GetCachedPackage(path, openIfNotInCache: true);
+        if (pcc.Game != game) throw new ArgumentException($"'{package}' is a {pcc.Game} package, not {game}.");
+        return pcc;
     }
 
     /// <summary>Navigation points chain through nextNavigationPoint, from the level's NavListStart to its NavListEnd.</summary>
@@ -316,13 +336,13 @@ internal static class LevelStreams
         return true;
     }
 
-    private static ExportEntry Import(IMEPackage pcc, ExportEntry level, ExportEntry original)
+    private static ExportEntry Import(IMEPackage pcc, ExportEntry level, ExportEntry original, PackageCache cache)
     {
         if (pcc.FindEntry($"{LevelPath}.{original.ObjectName.Instanced}") is { } clash)
         {
             throw new InvalidOperationException($"The level already has {clash.InstancedFullPath}, so an import would link to it instead of copying.");
         }
-        var rop = new RelinkerOptionsPackage { Cache = new PackageCache() };
+        var rop = new RelinkerOptionsPackage { Cache = cache };
         EntryImporter.ImportAndRelinkEntries(EntryImporter.PortingOption.CloneAllDependencies, original, pcc, level, true, rop, out var entry);
         var copy = entry as ExportEntry ?? throw new InvalidOperationException("The import did not create an export.");
         pcc.AddToLevelActorsIfNotThere(copy);

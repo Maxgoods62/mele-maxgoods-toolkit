@@ -56,3 +56,14 @@ asi_target (MeleBridge
 if (TARGET MeleBridge-LE1)
   set_target_properties (MeleBridge-LE1 PROPERTIES OUTPUT_NAME "MeleBridge")
 endif ()
+
+# Expand the per-game PCH beyond LESDK's _Global.pch.hpp with the heavy C++20 headers included across most TUs.
+foreach (game IN ITEMS LE1 LE2 LE3)
+  if (TARGET MeleBridge-${game})
+    target_precompile_headers (MeleBridge-${game} PRIVATE
+      <algorithm> <atomic> <chrono> <cmath> <condition_variable> <cstring>
+      <deque> <format> <functional> <memory> <mutex> <optional>
+      <stdexcept> <string> <unordered_map> <vector>
+      )
+  endif ()
+endforeach ()
