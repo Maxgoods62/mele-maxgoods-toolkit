@@ -60,6 +60,8 @@ ran on game files, and the game never loaded the result.
 - All `live_*` tools, and `npc_place`, whose NPC stayed after `mod_install`.
 - `game_cycle` from a closed game to a screenshot in 38 s.
 - `scenario.py`: a suite of about 40 checks, with a cold start through `game_cycle`.
+- `e2e.py`: Galaxy Map Normandy's tests, 64 checks over four game starts, from the build to the restore (`mod_install`,
+  `game_cycle`, `game_close`).
 - [Editor](design/in-game-editor.md) Phases 0 to 5a. Phase 5b is built, and its test is pending. Phase 5c is not built.
 - Catalog props spawn on the Normandy. `editor_import` ran through build and install, and it refused a conflict.
 - `le_find_file` matches the live TOC for 9,777 files.

@@ -58,6 +58,7 @@ and ask it to call `le_status`. [Getting started](docs/getting-started.md) cover
 | [YAML reference](docs/yaml-reference.md), [example](examples/README.md) | YAML mods (LE1) |
 | [Editor guide](docs/editor-guide.md), [design](docs/design/in-game-editor.md) | in-game editor (LE1) |
 | [Scenarios](docs/scenarios.md) | in-game test runner (LE1) |
+| [End-to-end runs](docs/e2e.md) | in-game test runs from build to restore (LE1) |
 | [LE1 lighting](docs/le1-lighting.md) | why an added NPC can render dark |
 | [Translating my mods](docs/translating.md) | translators: how to build a translation mod |
 | [Changelog](CHANGELOG.md) | changes by version |

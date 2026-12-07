@@ -53,6 +53,14 @@ mele-mcp, an MCP server on LegendaryExplorerCore 6.5, with 92 tools:
   `live_keep_ticking`, refuses save and load commands, backs a career's saves up before a run that saves and restores
   them with the game closed, and writes a report (`docs/scenarios.md`). Used in game on a suite of about 40 checks,
   with the cold start through `game_cycle`.
+- `scripts/e2e.py` runs a mod's in-game tests end to end on LE1: build (or a built mod folder), keep a copy of the
+  version installed, install the tested one through M3, start the game on each run's developer save, run the suites,
+  then close the game, put the saves and the kept version back, and write `summary.md` in plain words. A journal lets
+  `--restore-run` finish a restore a killed run left (`docs/e2e.md`). For it `scenario.py` gains `say`, the `key` step
+  (`e2e_win.py`), `elapsed`, `warn`, `assert_log` `order` and `only`, window pictures and `--require-install`; a
+  `count` whose `expect` is an earlier count's list passes only on the same objects, and every run writes `summary.md`
+  beside `report.md`. `e2e.py` refuses test files that save, load or restart the game. Used in game on Galaxy Map
+  Normandy: 64 checks over four game starts, with the saves and the installed version put back after each run.
 - LE2 and LE3 support, offline and not tested in game: `tlk_get` and `tlk_set` on loose `.tlk` files with their female
   table; `conv_read` and `conv_find`, with text from the base game and DLC `.tlk` files, highest mount winning, and
   female variants; `quest_map_get`, which also reads a `BioCodexMap`; `plot_map_get`, which also reads a
@@ -104,9 +112,10 @@ mele-mcp, an MCP server on LegendaryExplorerCore 6.5, with 92 tools:
   parameters. The donor may be a face of another game. `--sha1` stops the run on any other donor look.
 - lectool refuses to write, delete or save a file inside the Legendary Edition folder (mele-mcp's guard), refuses an
   output that is also an input, and exits 1 on an unknown command or an unknown `buildsound` flag.
-- Tests: `tools/mele-mcp/scripts/test.sh` runs `tests/MeleMcp.Core.Tests` (MSTest) and `scenario.py --selftest`. They
-  cover the write guard, lectool's exit codes and guard, and the bugs below. Tests that read game files skip without
-  the game, and `test.sh` then fails unless `--allow-skips` is given. No CI: run it before a push.
+- Tests: `tools/mele-mcp/scripts/test.sh` runs `tests/MeleMcp.Core.Tests` (MSTest) and the `--selftest` of
+  `scenario.py`, `e2e.py`, `e2e_win.py`, `e2e_install.py` and `e2e_report.py`. They cover the write guard, lectool's
+  exit codes and guard, and the bugs below. Tests that read game files skip without the game, and `test.sh` then fails
+  unless `--allow-skips` is given. No CI: run it before a push.
 - Fixed before release: `mod_check` took a sibling folder whose name starts with the mod's (`DLC_MOD_XB` for
   `DLC_MOD_X`) for the mod itself, and missed its id clashes. `conv_build`'s lip-sync copy replaced an existing line of
   the new strref, voiced or not. `mergemod_build` gave two exports' arrays of the same name one shared `.uc` file.

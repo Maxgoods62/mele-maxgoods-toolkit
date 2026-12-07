@@ -1,6 +1,7 @@
 """Runs in-game test suites (YAML or JSON) against LE1 through one long-lived mele-mcp server, and writes a report.
 
   scenario.py PATH [PATH...] [--only IDS] [--from ID] [--dry-run] [--out DIR] [--unattended]
+              [--require-install DLC=SHA256 ...]
   scenario.py --restore-saves [BACKUP_DIR] [--out DIR]
   scenario.py --selftest
 
@@ -8,8 +9,10 @@ PATH is a suite file (.yaml, .yml, .json) or a folder of them, run in name order
 skipped). The game must run, with MeleBridge 3 or later and the DebugLogger and Kismet Logger ASIs. Server settings as
 in mcp_call.py: the environment, then tools/mele-mcp/build.env (MELE_DOTNET, MELE_DLL or MELE_OUT, MELE_SCENARIO_OUT).
 The report goes to <out>\\<suite>\\<yyyymmdd-hhmmss>\\. --dry-run validates the suite offline and prints the plan;
---selftest checks the runner's own logic offline. Exit codes: 0 no FAIL, ERROR or ABORTED; 1 a FAIL or ERROR; 2 a usage,
-suite or prerequisite error; 3 ABORTED; 4 a save restore pending or failed. The format and the guards: docs/scenarios.md.
+--selftest checks the runner's own logic offline. --require-install stops the run before any file when the installed
+DLC folder does not hash to SHA256 (e2e_install.dlc_files). Exit codes: 0 no FAIL, ERROR or ABORTED; 1 a FAIL or ERROR;
+2 a usage, suite or prerequisite error; 3 ABORTED; 4 a save restore pending or failed. The format and the guards:
+docs/scenarios.md. The sibling modules e2e_win, e2e_install and e2e_report are imported only when a run needs them.
 """
 import argparse
 import contextlib
@@ -17,6 +20,7 @@ import datetime
 import fnmatch
 import glob
 import hashlib
+import importlib
 import io
 import json
 import math
@@ -66,7 +70,10 @@ FLUSH = "getall BioWorldInfo bHasPathNodes"
 LOG_PROBE = 5
 # Objects one live_find returns. A finder that matches more fails its step (Runner.live_objects).
 FIND_LIMIT = 500
-ENTRY = re.compile(r"^\[[\d:.]+ (\w+)\] ")
+ENTRY = re.compile(r"^\[([\d:.]+) (\w+)\] ")
+# The prefix DebugLogger puts before a script's LogInternal line: a log regex also matches the words after it (message).
+LOG_INTERNAL = re.compile(r"^LogInternal\(\) from \S+ \S+: ")
+CLOCK = re.compile(r"(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)")
 GETALL = re.compile(r"^appLogErrorf: (?:\d+\) \S+ \S+\.\w+ =|\t\d+: )")
 SYNC_LOAD = re.compile(r"Loading package synchronously: (\S+)$")
 SAVE_LOAD = re.compile(r"Loading (\S+) on device Id")
@@ -78,13 +85,20 @@ LOADING = re.compile(r"did not take the request in time|did not answer|not found
 VAR = re.compile(r"\$\{([^}]+)\}")
 IDENT = re.compile(r"[a-z0-9_-]+")
 BUILTINS = {"map", "world", "pc", "player", "gvt", "gui", "run_dir", "stamp", "file", "check", "career"}
-COMMON = {"name", "optional", "save_as"}
-SOURCES = {"status", "get", "call", "count", "plot", "distance", "kismet", "log", "all", "any"}
+# say: a plain sentence for the person who reads the summary; copied into the results, otherwise ignored.
+COMMON = {"name", "optional", "save_as", "say"}
+SOURCES = {"status", "get", "call", "count", "plot", "distance", "kismet", "log", "elapsed", "all", "any"}
 EXPECT_OPS = {"eq", "ne", "min", "max", "lt", "gt", "in", "contains", "regex", "null", "len"}
 FINDER = {"class", "tag", "name_contains", "path_contains", "where", "alive"}
-TOP = {"suite", "id", "title", "game", "out", "include", "career", "saves", "cold_start", "skip", "rows", "restore",
-       "vars", "macros", "setup", "checks", "teardown"}
-CHECK_KEYS = {"id", "title", "row", "skip", "needs", "steps", "cleanup"}
+TOP = {"suite", "id", "title", "say", "game", "out", "include", "career", "saves", "cold_start", "skip", "rows",
+       "restore", "vars", "macros", "setup", "checks", "teardown"}
+CHECK_KEYS = {"id", "title", "say", "row", "skip", "needs", "steps", "cleanup"}
+# Key names of the key step, as e2e_win.KEYS has them. F5 and F9 are quicksave and quickload: refused.
+KEY_NAMES = {"esc", "enter", "space", "tab", "backspace", "up", "down", "left", "right"} | \
+    {chr(c) for c in range(ord("a"), ord("z") + 1)} | set("0123456789") | {f"f{n}" for n in range(1, 13)}
+REFUSED_KEYS = {"f5": "quicksave", "f9": "quickload"}
+# Seconds between two FLUSH commands sent to read the log (fresh_log): DebugLogger writes info lines out every 5 s.
+FLUSH_EVERY = 1.0
 # kind: (argument keys, the key a scalar value stands for, required keys)
 KINDS = {
     "use": ({"macro", "with"}, "macro", {"macro"}),
@@ -95,11 +109,12 @@ KINDS = {
     "wait_loaded": ({"map", "expect_load", "allow_party", "settle", "load_grace", "timeout"}, None, set()),
     "plot": ({"bool", "int", "float"}, None, set()),
     "assert_plot": ({"bool", "int", "float"}, None, set()),
-    "assert": (SOURCES | {"expect"}, None, set()),
-    "wait_until": (SOURCES | {"expect", "timeout", "stable", "poll"}, None, set()),
+    "assert": (SOURCES | {"expect", "warn"}, None, set()),
+    "wait_until": (SOURCES | {"expect", "warn", "timeout", "stable", "poll"}, None, set()),
     "sleep": ({"seconds"}, "seconds", {"seconds"}),
     "mark": ({"name"}, "name", {"name"}),
-    "live_get": ({"object", "property", "depth", "expect"}, None, {"object", "property"}),
+    "key": ({"key", "hold_ms", "times", "gap_ms"}, "key", {"key"}),
+    "live_get": ({"object", "property", "depth", "expect", "warn"}, None, {"object", "property"}),
     "live_set": ({"object", "property", "value"}, None, {"object", "property", "value"}),
     "live_call": ({"object", "function", "args", "expect", "timeout"}, None, {"object", "function"}),
     "count": ({"find", "expect"}, None, {"find"}),
@@ -111,7 +126,7 @@ KINDS = {
     "compare": ({"snapshot", "ignore", "tol", "objects", "props"}, None, set()),
     "quicksave": ({"timeout"}, None, set()),
     "screenshot": ({"name", "review", "max_width"}, "name", {"name"}),
-    "assert_log": ({"since", "errors", "regex", "ignore", "expect"}, None, set()),
+    "assert_log": ({"since", "errors", "regex", "ignore", "expect", "warn", "order", "only"}, None, set()),
     "compare_log": ({"with", "since", "mode", "ignore"}, None, {"with"}),
     "assert_kismet": ({"since", "contains", "expect", "order"}, None, set()),
     "prompt": ({"text", "until", "timeout"}, "text", {"text"}),
@@ -121,12 +136,17 @@ KINDS = {
     "close_game": ({"timeout", "force"}, None, set()),
     "backup_saves": (set(), None, set()), "restore_saves": (set(), None, set()), "status": (set(), None, set()),
 }
-SAVE_AS = {"live_get", "live_call", "count", "distance", "snapshot", "assert_log", "watch", "status", "squad_pick"}
+SAVE_AS = {"live_get", "live_call", "count", "distance", "snapshot", "assert_log", "watch", "status", "squad_pick",
+           "key", "assert", "wait_until"}
 CAREER_KINDS = {"quickload", "quicksave", "backup_saves", "restore_saves"}
 
 
 class SuiteError(Exception):
     """A usage, suite or prerequisite problem: exit 2."""
+
+
+class NotInstalled(SuiteError):
+    """--require-install: the installed DLC is not the build under test, so nothing runs (exit 2)."""
 
 
 class RestorePending(Exception):
@@ -234,13 +254,72 @@ def to_wsl(path):
         return path
 
 
+def e2e_module(name):
+    """A sibling module of this script (e2e_win, e2e_install, e2e_report), imported when a run first needs it: python3 -I
+    leaves this folder off sys.path, and an engine-1 run works without them."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    return importlib.import_module(name)
+
+
+# The calls into the sibling modules. Runner keeps post_key and window_shot as attributes, and the rest are looked up
+# here at call time, so --selftest swaps each for a fake.
+
+def tasklist_rows():
+    """Every process, from tasklist.exe with no filter (e2e_win.full_tasklist)."""
+    return e2e_module("e2e_win").full_tasklist()
+
+
+def win_post_key(key, hold_ms):
+    return e2e_module("e2e_win").post_key(key, hold_ms=hold_ms)
+
+
+def win_window_shot(path, max_width):
+    return e2e_module("e2e_win").window_shot(path, max_width=max_width)
+
+
+def installed_dlc_sha(dlc, le=None):
+    """The dlc_files hash of an installed DLC folder (e2e_install)."""
+    mod = e2e_module("e2e_install")
+    return mod.dlc_files(mod.dlc_dir(dlc, le))["sha256"]
+
+
+def plain_summary(run_dir, res):
+    """summary.md, the plain-words page of a run (e2e_report)."""
+    return e2e_module("e2e_report").write_summary(run_dir, res)
+
+
 def le1_running():
-    """Whether MassEffect1.exe runs; a failed tasklist counts as running, as in build.sh."""
+    """Whether MassEffect1.exe runs, read from the whole task list (e2e_win.full_tasklist). A failed read counts as
+    running, as in build.sh. Without e2e_win, the filtered tasklist of engine 1 answers."""
+    try:
+        rows = tasklist_rows()
+    except ImportError:
+        return le1_running_filtered()
+    except Exception:  # e2e_win.EnvError: tasklist failed, or a list without svchost.exe is not trusted
+        return True
+    return any(str(r.get("image", "")).casefold() == "masseffect1.exe" for r in rows)
+
+
+def le1_running_filtered():
     try:
         return "masseffect1.exe" in sh(["tasklist.exe", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq MassEffect1.exe"],
                                        30).lower()
     except (OSError, subprocess.SubprocessError):
         return True
+
+
+def parse_require(items):
+    """{DLC: sha256} from the --require-install DLC=SHA256 values; SuiteError on a malformed one."""
+    out = {}
+    for item in items or []:
+        dlc, sep, want = str(item).partition("=")
+        dlc, want = dlc.strip(), want.strip()
+        if not sep or not re.fullmatch(r"[A-Za-z0-9_.-]+", dlc) or not re.fullmatch(r"[0-9a-fA-F]{64}", want):
+            raise SuiteError(f"--require-install {item}: use DLC_FOLDER=SHA256 (64 hex digits)")
+        out[dlc] = want.lower()
+    return out
 
 
 def documents():
@@ -362,16 +441,58 @@ def vec(v):
     return p
 
 
-def entries(lines):
-    """DebugLogger entries, (level, text): a timestamped line plus the untimed lines after it."""
+def timed_entries(lines):
+    """DebugLogger entries, (time, level, text): a timestamped line plus the untimed lines after it. time is the
+    'HH:MM:SS.mmm' of the line's prefix, the game's local wall clock."""
     out = []
     for line in lines:
         m = ENTRY.match(line)
         if m:
-            out.append([m.group(1), line[m.end():]])
+            out.append([m.group(1), m.group(2), line[m.end():]])
         elif line.strip() and out:
-            out[-1][1] += "\n" + line.strip()
+            out[-1][2] += "\n" + line.strip()
     return [tuple(e) for e in out]
+
+
+def entries(lines):
+    """DebugLogger entries, (level, text)."""
+    return [(level, text) for _, level, text in timed_entries(lines)]
+
+
+def message(text):
+    """An entry's first line without DebugLogger's 'LogInternal() from <class> <object>: ' prefix: the mod's own words."""
+    line = text.split("\n")[0]
+    m = LOG_INTERNAL.match(line)
+    return line[m.end():] if m else line
+
+
+def log_match(rx, text):
+    """Whether a log regex (any case) matches an entry: its whole text, or its message, so '^...$' can anchor the words
+    a mod logs."""
+    return re.search(rx, text, re.I) is not None or re.search(rx, message(text), re.I) is not None
+
+
+def clock(value):
+    """Seconds since midnight of 'HH:MM:SS.mmm'; StepFail for anything else."""
+    m = CLOCK.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not m:
+        raise StepFail(f"not a time of day (HH:MM:SS.mmm): {short(value, 80)}")
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+
+
+def span(start, end):
+    """Seconds from one time of day to another. Across midnight the clock starts again at 0, so the result is taken
+    within half a day either way: 23:59:59.5 to 00:00:01.0 is 1.5 s."""
+    d = end - start
+    if d < -43200:
+        d += 86400
+    elif d > 43200:
+        d -= 86400
+    return d
+
+
+def band_text(warn):
+    return " ".join(f"{k} {short(w)}" for k, w in warn.items()) if isinstance(warn, dict) else f"== {short(warn)}"
 
 
 def is_problem(level, text):
@@ -801,7 +922,8 @@ def suite_paths(paths):
     for p in paths:
         if os.path.isdir(p):
             out += sorted(os.path.join(p, n) for n in os.listdir(p) if n.lower().endswith((".yaml", ".yml", ".json"))
-                          and not n.startswith("_") and not n.upper().startswith("README"))
+                          and not n.startswith("_") and not n.upper().startswith("README")
+                          and n.lower() not in ("e2e.yaml", "e2e.yml"))  # e2e.py's settings, not a suite
         elif os.path.isfile(p):
             out.append(p)
         else:
@@ -826,7 +948,7 @@ def split_step(step):
         args = {}
     elif isinstance(value, dict) and kind not in ("keep_ticking", "sleep", "mark"):
         args = dict(value)
-        for k in ("save_as", "optional"):  # also taken inside the mapping
+        for k in ("save_as", "optional", "say"):  # also taken inside the mapping
             if k in args and k not in keys:
                 common[k] = args.pop(k)
     elif scalar and not isinstance(value, (dict, list)):
@@ -881,13 +1003,40 @@ def condition_errors(cond):
     src = [k for k in cond if k in SOURCES]
     if len(src) != 1:
         return [f"a condition needs exactly one of {', '.join(sorted(SOURCES))}"]
-    errs = expect_errors(cond.get("expect"))
+    errs = expect_errors(cond.get("expect")) + expect_errors(cond.get("warn"))
     if src[0] in ("all", "any"):
         if not isinstance(cond[src[0]], list):
             return [f"{src[0]} takes a list of conditions"]
         for c in cond[src[0]]:
             errs += condition_errors(c)
+    if src[0] == "elapsed":
+        e = cond["elapsed"]
+        if not isinstance(e, dict) or set(e) != {"from", "to"}:
+            return errs + ["elapsed takes {from, to}"]
+        errs += moment_errors(e["from"], "from") + moment_errors(e["to"], "to")
+        if "expect" not in cond:
+            errs.append("elapsed needs expect (seconds, e.g. {min: 10, max: 30})")
     return errs
+
+
+def moment_errors(end, which):
+    """An end of elapsed: '${press}' (a key step's save_as), 'HH:MM:SS.mmm', or {log: regex, since} (also
+    {log: {regex, since}})."""
+    # YAML reads an unquoted 12:00:00.000 as a number (base 60), hence 'quoted'
+    hint = [f"elapsed: {which} is '${{<a key step's save_as>}}', a quoted 'HH:MM:SS.mmm' or {{log: regex, since}}"]
+    if isinstance(end, str):
+        return [] if "${" in end or CLOCK.fullmatch(end.strip()) else hint
+    if not isinstance(end, dict):
+        return hint
+    if "at_local" in end:
+        return []
+    log = end.get("log")
+    if set(end) - {"log", "since"} or log is None:
+        return hint
+    if isinstance(log, dict):
+        return [] if isinstance(log.get("regex"), str) and not set(log) - {"regex", "since"} and "since" not in end \
+            else hint
+    return [] if isinstance(log, str) else hint
 
 
 def expect_errors(expect):
@@ -908,7 +1057,9 @@ def step_errors(step):
     errs += [f"{kind}: {k} is required" for k in sorted(required - set(a))]
     if common.get("save_as") and kind not in SAVE_AS:
         errs.append(f"{kind} has no value for save_as")
-    errs += expect_errors(a.get("expect"))
+    if "say" in common and not isinstance(common["say"], str):
+        errs.append("say is a sentence in plain words (a string)")
+    errs += expect_errors(a.get("expect")) + expect_errors(a.get("warn"))
     check = {
         "load": ("slot" in a) != ("save" in a), "teleport": sum(k in a for k in ("to", "near", "ahead")) == 1,
         "raise_event": ("object" in a or "name" in a) and a.get("pick", "one") in ("one", "all"),
@@ -931,10 +1082,37 @@ def step_errors(step):
                 errs.append(f"{kind}: {k} takes {{id: value}}")
     if kind in ("assert", "wait_until"):
         errs += condition_errors({k: v for k, v in a.items() if k not in ("timeout", "stable", "poll")})
+    if kind == "key":
+        errs += key_errors(a)
+    if kind == "assert_log" and ("order" in a or "only" in a):
+        order = a.get("order", [])
+        if not isinstance(order, list) or not all(isinstance(x, str) for x in order) or "order" in a and not order:
+            errs.append("assert_log: order is a list of regexes")
+        if "only" in a and not isinstance(a["only"], str):
+            errs.append("assert_log: only is one regex")
+        if any(k in a for k in ("regex", "expect", "warn")):
+            errs.append("assert_log: order and only go without regex, expect and warn (count in another assert_log)")
     if kind == "prompt" and a.get("until") is not None:
         errs += condition_errors(a["until"])
     if kind == "count" and isinstance(a.get("find"), dict):
         errs += finder_errors(a["find"].get("find", a["find"]))
+    return errs
+
+
+def key_errors(a):
+    errs, key = [], a.get("key")
+    name = str(key).strip().lower() if isinstance(key, (str, int)) and not isinstance(key, bool) else None
+    if name is None:
+        errs.append(f"key: {short(key, 40)} is not a key name (quote it)")
+    elif name in REFUSED_KEYS:
+        errs.append(f"key: {name} is refused: it is {REFUSED_KEYS[name]}")
+    elif "${" not in name and name not in KEY_NAMES:
+        errs.append(f"key: unknown key {name} (esc, enter, space, tab, backspace, arrows up down left right, a-z, 0-9, "
+                    "f1-f12 but f5 and f9)")
+    for k, low, high in (("hold_ms", 1, 5000), ("times", 1, 50), ("gap_ms", 0, 60000)):
+        v = a.get(k)
+        if v is not None and not (isinstance(v, int) and not isinstance(v, bool) and low <= v <= high):
+            errs.append(f"key: {k} is a whole number from {low} to {high}")
     return errs
 
 
@@ -977,7 +1155,9 @@ def context_errors(step, scope, f, names, marks, snaps):
     if kind == "quicksave" and not doc.get("saves"):
         errs.append("quicksave needs saves: true in the file")
     conds = conditions(a) if kind in ("assert", "wait_until", "prompt") else []
-    for since in [a.get("since")] + [dig(c, f"{k}.since") for c in conds for k in ("kismet", "log")]:
+    sinces = [a.get("since")] + [dig(c, f"{k}.since") for c in conds for k in ("kismet", "log")]
+    sinces += [dig(c, f"elapsed.{end}.{at}since") for c in conds for end in ("from", "to") for at in ("", "log.")]
+    for since in sinces:
         if since is not None and since not in ("file", "check", "step", "load") and since not in marks:
             errs.append(f"since: {since}: no such mark (file, check, step, load or mark:<name>)")
     if kind == "compare" and "snapshot" in a and a["snapshot"] not in snaps:
@@ -1016,6 +1196,8 @@ def validate(f):
         err("suite: required, [a-z0-9_-]+")
     if not doc.get("title"):
         err("title: required")
+    if "say" in doc and not isinstance(doc["say"], str):
+        err("say: a sentence in plain words (a string)")
     if doc.get("game", GAME) != GAME:
         err(f"game: only {GAME}")
     for kind, ids in (doc.get("restore") or {}).items():
@@ -1040,6 +1222,8 @@ def validate(f):
                 err(f"check {c['id']}: unknown key {k}")
         if not set(c.get("needs") or []) <= {"user"}:
             err(f"check {c['id']}: needs takes [user]")
+        if "say" in c and not isinstance(c["say"], str):
+            err(f"check {c['id']}: say is a sentence in plain words (a string)")
     names, marks, snaps = set(BUILTINS) | set(f["vars"]), set(), set()
     lists = all_steps(f)
     for where, steps in lists:
@@ -1059,8 +1243,9 @@ def validate(f):
                 marks.add(f"mark:{a['name']}")
             if kind == "snapshot":
                 snaps.add(a["name"])
-    for where, steps in lists:
-        if where.startswith("macros.") or not isinstance(steps, list):
+    # all_steps puts the macros last: drop them by position, since a check may be named "macros".
+    for where, steps in lists[:len(lists) - len(f["macros"])]:
+        if not isinstance(steps, list):
             continue
         try:
             flat = flatten(steps, f["macros"])
@@ -1110,15 +1295,19 @@ def select_checks(files, only, start):
     return out
 
 
-def dry_run(selected):
+def dry_run(selected, required=None):
     files = len(selected)
     print(f"suite {selected[0][0]['doc']['suite']}: {files} file(s), {sum(len(c) for _, c in selected)} check(s) "
           "(dry run: validated offline, nothing sent)")
+    for dlc, want in (required or {}).items():
+        print(f"install check before the first file: {dlc} must hash to {want}")
     for f, checks in selected:
         doc = f["doc"]
         flags = [k for k in ("saves", "cold_start") if doc.get(k)] + ([f"career {doc['career']}"] if doc.get("career") else [])
         flags += [f"restore {k} {v}" for k, v in (doc.get("restore") or {}).items() if v]
         print(f"\n{f['id']}  {doc['title']}" + (f"  [{', '.join(flags)}]" if flags else ""))
+        if doc.get("say"):
+            print(f"  say: {doc['say']}")
         if doc.get("skip"):
             print(f"  SKIP (whole file, nothing runs): {doc['skip']}")
         parts = [("setup", None, doc.get("setup"))] + [(c["id"], c, c.get("steps")) for c in checks] + \
@@ -1132,9 +1321,13 @@ def dry_run(selected):
             elif c and "user" in (c.get("needs") or []):
                 head += "  (needs a person: SKIP with --unattended)"
             print(head)
+            if c and c.get("say"):
+                print(f"    say: {c['say']}")
             for i, (step, _) in enumerate(flatten(steps, f["macros"]), 1):
                 kind, a, common = split_step(step)
                 print(f"    {i:2} {kind} {short(a, 110) if a else ''}" + (f"  # {common['name']}" if common.get("name") else ""))
+                if common.get("say"):
+                    print(f"          say: {common['say']}")
             if c and c.get("cleanup"):
                 print(f"    cleanup: {len(flatten(c['cleanup'], f['macros']))} step(s)")
     return 0
@@ -1241,6 +1434,10 @@ class Runner:
         self.stamp, self.bridge, self.saves = time.strftime("%Y%m%d-%H%M%S"), None, {}
         self.suite = self.suite_root = self.calls_file = None
         self.game = GAME
+        # The game window (e2e_win) and the server, as attributes so --selftest can swap them for fakes.
+        self.post_key, self.window_shot, self.new_session = win_post_key, win_window_shot, Session
+        # flushed_t: when the last FLUSH went (fresh_log); install_check: what --require-install found
+        self.flushed_t, self.install_check = 0.0, None
 
     # -- tools, variables, objects --
 
@@ -1480,25 +1677,40 @@ class Runner:
     def flush_mark(self):
         """Log offsets after a forced DebugLogger flush, so no older line can land after them."""
         try:
+            self.flushed_t = time.time()
             self.call("live_console", {"command": FLUSH, "timeoutSeconds": 10})
         except ToolError as e:
             self.note(f"log flush failed ({short(str(e), 80)}): a mark may be early")
         return self.logs.offsets()
+
+    def fresh_log(self):
+        """Before a read of info lines: DebugLogger writes them out only every 5 s, or with a warning, and the FLUSH
+        answer logs as an error. Sent at most once every FLUSH_EVERY seconds, so a fast poll does not flood the
+        console."""
+        if time.time() - self.flushed_t < FLUSH_EVERY:
+            return
+        self.flushed_t = time.time()
+        try:
+            self.call("live_console", {"command": FLUSH, "timeoutSeconds": 3})
+        except ToolError as e:
+            self.note(f"log flush failed ({short(str(e), 80)}): the last info lines may not be read yet")
 
     def mark_at(self, since):
         if since not in self.marks:
             raise StepFail(f"no mark {since} yet")
         return self.marks[since]
 
-    def log_entries(self, since, errors=True, regex=None, ignore=None):
+    def log_entries(self, since, errors=True, regex=None, ignore=None, timed=False):
+        """DebugLogger entries since a mark, (level, text) or with timed (time, level, text). Regexes match the whole
+        text or the message (log_match)."""
         self.logs.require(0)
         found = []
-        for level, text in entries(self.logs.lines(0, self.mark_at(since)[0])[0]):
+        for t, level, text in timed_entries(self.logs.lines(0, self.mark_at(since)[0])[0]):
             if GETALL.search(text) or errors and not is_problem(level, text):
                 continue
-            if any(re.search(rx, text, re.I) for rx in ignore or []) or regex and not re.search(regex, text, re.I):
+            if any(log_match(rx, text) for rx in ignore or []) or regex and not log_match(regex, text):
                 continue
-            found.append((level, text))
+            found.append((t, level, text) if timed else (level, text))
         return found
 
     def kismet_lines(self, since):
@@ -1580,6 +1792,26 @@ class Runner:
             raise StepFail(f"{what}: {short(value)}, expected {text}")
         return value
 
+    def band(self, value, warn, what):
+        """The warn band of a step whose expect passed: a value outside it makes the step WARN (run_step keeps that
+        status), with the value seen."""
+        if warn is None:
+            return
+        warn = self.interp(warn)
+        if check_expect(value, warn)[0]:
+            return
+        self.rec.update(status="WARN", seen=short(value),
+                        expected=f"{self.rec.get('expected') or ''}; warn band {band_text(warn)}".lstrip("; "),
+                        detail=f"{what} {short(value)} is outside the warning band {band_text(warn)}")
+
+    def plain(self, text):
+        """A say sentence with ${name} filled from the macro's with-values and plain variables; no live call, so
+        anything else stays as written."""
+        def one(m):
+            v = self.scope.get(m.group(1).strip(), self.vars.get(m.group(1).strip()))
+            return str(v) if isinstance(v, (str, int, float)) and "${" not in str(v) else m.group(0)
+        return VAR.sub(one, str(text or ""))
+
     # -- conditions --
 
     def measure(self, cond):
@@ -1602,9 +1834,38 @@ class Runner:
             text = str(self.interp(a["contains"])).casefold()
             return sum(text in line.casefold() for line in self.kismet_lines(a.get("since", "check")))
         if src == "log":
+            if not a.get("errors_only", False):
+                self.fresh_log()
             return len(self.log_entries(a.get("since", "check"), a.get("errors_only", False), self.interp(a["regex"])))
+        if src == "elapsed":
+            return self.elapsed(a)
         results = (self.holds(c)[0] for c in a)
         return all(results) if src == "all" else any(results)
+
+    def elapsed(self, a):
+        """Seconds from a['from'] to a['to'], across midnight (span)."""
+        (t0, w0), (t1, w1) = self.moment(a["from"], "from"), self.moment(a["to"], "to")
+        d = round(span(t0, t1), 3)
+        self.rec["detail"] = f"from {w0} to {w1}: {d:g} s"
+        return d
+
+    def moment(self, end, which):
+        """(seconds since midnight, what it is) of an end of elapsed: a value with at_local (a key step's save_as),
+        'HH:MM:SS.mmm', or {log: regex, since}: the first DebugLogger entry since the mark that matches."""
+        if isinstance(end, dict) and "log" in end:
+            log = end["log"]
+            rx, since = (log.get("regex"), log.get("since", "check")) if isinstance(log, dict) else \
+                (log, end.get("since", "check"))
+            rx = str(self.interp(rx))
+            self.fresh_log()
+            hit = next(iter(self.log_entries(since, False, rx, timed=True)), None)
+            if hit is None:
+                raise StepFail(f"elapsed {which}: no log line matches {rx} since {since}")
+            return clock(hit[0]), f"the log line at {hit[0]} ({short(message(hit[2]), 80)})"
+        v = self.interp(end)
+        if isinstance(v, dict):
+            v = v.get("at_local", v.get("at"))
+        return clock(v), str(v)
 
     def holds(self, cond):
         """(ok, value, the expectation as text)."""
@@ -1660,8 +1921,9 @@ class Runner:
         """One step; waits: the next step is a wait_loaded."""
         kind, a, common = split_step(step)
         self.scope = scope
-        rec = self.rec = {"i": i, "kind": kind, "name": common.get("name") or "", "status": "ok", "t": now_iso(),
-                          "ms": 0, "args": self.soft(a), "seen": None, "expected": None, "detail": ""}
+        rec = self.rec = {"i": i, "kind": kind, "name": common.get("name") or "", "say": self.plain(common.get("say")),
+                          "status": "ok", "t": now_iso(), "ms": 0, "args": self.soft(a), "seen": None,
+                          "expected": None, "detail": ""}
         records.append(rec)
         self.marks["step"] = self.logs.offsets() if self.logs else (0, 0)
         t0 = time.time()
@@ -1696,8 +1958,9 @@ class Runner:
         return rec["status"] in ("ok", "WARN")
 
     def run_check(self, f, c):
-        res = self.cur = {"id": c["id"], "title": c.get("title", ""), "row": c.get("row", ""), "status": "PASS",
-                          "reason": "", "warns": [], "duration": 0, "steps": [], "cleanup": [], "shots": []}
+        res = self.cur = {"id": c["id"], "title": c.get("title", ""), "say": self.plain(c.get("say")),
+                          "row": c.get("row", ""), "status": "PASS", "reason": "", "warns": [], "duration": 0,
+                          "steps": [], "cleanup": [], "shots": []}
         self.check_id, self.review, self.trigger = c["id"], False, None
         self.close_load_window()  # no check starts with a load still expected
         self.end_ticking_off(f"{f['id']}/{c['id']}")  # nor with a keep_ticking: off of the check before
@@ -1728,21 +1991,22 @@ class Runner:
     def run_file(self, f, checks):
         self.file, doc = f, f["doc"]
         self.vars, self.macros, self.snapshots = dict(f["vars"]), f["macros"], {}
-        fres = self.cur = {"id": f["id"], "title": doc["title"], "status": "PASS", "skip": doc.get("skip"),
-                           "setup": [], "teardown": [], "checks": [], "warns": [], "shots": []}
+        fres = self.cur = {"id": f["id"], "title": doc["title"], "say": self.plain(doc.get("say")), "status": "PASS",
+                           "skip": doc.get("skip"), "setup": [], "teardown": [], "checks": [], "warns": [], "shots": []}
         if doc.get("skip"):
             fres["status"] = "SKIP"
-            fres["checks"] = [{"id": c["id"], "title": c.get("title", ""), "row": c.get("row", ""), "status": "SKIP",
-                               "reason": str(doc["skip"]), "warns": [], "duration": 0, "steps": [], "shots": []}
-                              for c in checks]
+            fres["checks"] = [{"id": c["id"], "title": c.get("title", ""), "say": self.plain(c.get("say")),
+                               "row": c.get("row", ""), "status": "SKIP", "reason": str(doc["skip"]), "warns": [],
+                               "duration": 0, "steps": [], "shots": []} for c in checks]
             return fres
         self.marks = {"file": self.flush_mark()}
         self.check_id, restore, loads = "setup", [], self.loads
         self.end_ticking_off(f"{f['id']}/setup")  # a keep_ticking: off of the file before ends here
 
         def none_ran(status, reason):
-            fres["checks"] = [{"id": c["id"], "title": c.get("title", ""), "row": c.get("row", ""), "status": status,
-                               "reason": reason, "warns": [], "duration": 0, "steps": [], "shots": []} for c in checks]
+            fres["checks"] = [{"id": c["id"], "title": c.get("title", ""), "say": self.plain(c.get("say")),
+                               "row": c.get("row", ""), "status": status, "reason": reason, "warns": [], "duration": 0,
+                               "steps": [], "shots": []} for c in checks]
         try:
             try:
                 ready = self.run_list(doc.get("setup"), f"{f['id']}/setup", fres["setup"])
@@ -2078,10 +2342,11 @@ class Runner:
         self.rec["seen"], self.rec["expected"] = short(v), text
         if not ok:
             raise StepFail(f"{short(v)}, expected {text}")
+        self.band(v, a.get("warn"), "the value")
         return v
 
     def k_wait_until(self, a):
-        cond = {k: v for k, v in a.items() if k not in ("timeout", "stable", "poll")}
+        cond = {k: v for k, v in a.items() if k not in ("timeout", "stable", "poll", "warn")}
         timeout, stable, poll = float(a.get("timeout", 30)), float(a.get("stable", 0)), float(a.get("poll", 1))
         deadline, since, v, text = time.time() + timeout, None, None, ""
         while True:
@@ -2093,6 +2358,7 @@ class Runner:
             since = (since or now) if ok else None
             if ok and now - since >= stable:
                 self.rec["seen"], self.rec["expected"] = short(v), text
+                self.band(v, a.get("warn"), "the final value")
                 return v
             if now >= deadline:
                 self.fail(f"not true within {timeout:g} s (last {short(v, 100)}, expected {text})", v, text)
@@ -2104,11 +2370,37 @@ class Runner:
     def k_mark(self, a):
         self.marks["mark:" + str(a["name"])] = self.flush_mark()
 
+    def k_key(self, a):
+        """Presses a key in the game window (e2e_win.post_key: no mouse, no focus change), times times, gap_ms
+        apart. Returns the last press, whose at_local an elapsed can start from."""
+        key = str(self.interp(a["key"])).strip().lower()
+        if key in REFUSED_KEYS:
+            raise GuardError(f"key {key} refused: it is {REFUSED_KEYS[key]}")
+        if key not in KEY_NAMES:
+            raise StepFail(f"unknown key {key}")
+        hold, times, gap = int(a.get("hold_ms", 60)), int(a.get("times", 1)), float(a.get("gap_ms", 400)) / 1000
+        pressed, sent = [], None
+        for n in range(times):
+            if n:  # gap_ms from the start of one press to the next: each send takes about 0.4 s itself
+                self.sleep(max(0.0, gap - (time.monotonic() - sent)))
+            sent = time.monotonic()
+            try:
+                pressed.append(self.post_key(key, hold))
+            except ValueError as e:  # e2e_win refuses the name
+                raise GuardError(f"key {key} refused: {e}")
+            except Exception as e:  # e2e_win.EnvError (no game, no window), or no e2e_win
+                raise StepFail(f"the key {key} did not reach the game ({type(e).__name__}: {e})")
+        last = pressed[-1] if isinstance(pressed[-1], dict) else {"key": key}
+        self.rec["detail"] = f"{key} pressed {times}x at " + ", ".join(str((p or {}).get("at_local")) for p in pressed)
+        return last
+
     def k_live_get(self, a):
         v = self.read(a["object"], a["property"], a.get("depth"))
         if "expect" in a:
-            return self.expect(v, a["expect"], a["property"])
-        self.rec["seen"] = short(v)
+            self.expect(v, a["expect"], a["property"])
+        else:
+            self.rec["seen"] = short(v)
+        self.band(v, a.get("warn"), a["property"])
         return v
 
     def k_live_set(self, a):
@@ -2134,8 +2426,17 @@ class Runner:
 
     def k_count(self, a):
         paths = self.find_all(a["find"])
-        if "expect" in a:
-            self.expect(len(paths), a["expect"], "matching live objects")
+        want = self.interp(a["expect"]) if "expect" in a else None
+        if isinstance(want, list):
+            # A list (an earlier count's save_as) means the same objects, in any order: the step names what came and
+            # what went, which a number alone cannot.
+            new, gone = sorted(set(paths) - set(map(str, want))), sorted(set(map(str, want)) - set(paths))
+            self.rec["seen"], self.rec["expected"] = short(paths), f"the same {len(want)} objects"
+            if new or gone:
+                raise StepFail(f"matching live objects: {len(paths)}, expected the same {len(want)} as before; "
+                               f"new: {short(new)}; gone: {short(gone)}")
+        elif "expect" in a:
+            self.expect(len(paths), want, "matching live objects")
         self.rec["detail"] = short(paths)
         return paths
 
@@ -2348,20 +2649,65 @@ class Runner:
         self.rec["detail"] = f"{name} saved"
 
     def k_screenshot(self, a):
+        """The game window by its class (e2e_win.window_shot), else the game_screenshot tool."""
         self.shot_n += 1
         name = re.sub(r"[^\w.-]+", "_", f"{self.shot_n:02d}-{self.file['id']}-{self.check_id}-{self.interp(a['name'])}")
         os.makedirs(os.path.join(self.run_dir, "shots"), exist_ok=True)
-        self.call("game_screenshot", {"path": f"{self.run_win}\\shots\\{name}.png", "maxWidth": a.get("max_width", 1280)})
+        win, width = f"{self.run_win}\\shots\\{name}.png", int(a.get("max_width", 1280))
+        assert_writable(win, self.install)
+        how, path = "window capture", os.path.join(self.run_dir, "shots", f"{name}.png")
+        try:
+            self.window_shot(path, width)
+            if not os.path.isfile(path):
+                raise StepFail("it wrote no file")
+        except Exception as e:  # e2e_win.EnvError (minimized, no window), or no e2e_win
+            how = f"game_screenshot, the window capture failed ({type(e).__name__}: {short(str(e), 100)})"
+            self.call("game_screenshot", {"path": win, "maxWidth": width})
         self.cur["shots"].append(f"shots/{name}.png")
         self.review = self.review or bool(a.get("review"))
-        self.rec["detail"] = f"shots/{name}.png"
+        self.rec["detail"] = f"shots/{name}.png by {how}"
 
     def k_assert_log(self, a):
-        found = self.log_entries(a.get("since", "check"), a.get("errors", True), self.interp(a.get("regex")),
-                                 a.get("ignore"))
+        if "order" in a or "only" in a:
+            return self.log_order(a)
+        errors = a.get("errors", True)
+        if not errors:
+            self.fresh_log()
+        found = self.log_entries(a.get("since", "check"), errors, self.interp(a.get("regex")), a.get("ignore"))
         self.rec["detail"] = "\n".join(f"[{lv}] {t.splitlines()[0]}" for lv, t in found[:12])
         self.expect(len(found), a.get("expect", {"max": 0}), "log entries")
+        self.band(len(found), a.get("warn"), "log entries:")
         return sorted({normalise(t) for _, t in found})
+
+    def log_order(self, a):
+        """assert_log order: each regex matches an entry after the previous one's match, all since the mark. only: no
+        other entry of that family (matching only) since the mark. Every entry counts, not only problems, unless
+        errors: true. Returns the matched lines."""
+        errors = a.get("errors", False)
+        if not errors:
+            self.fresh_log()
+        pool = self.log_entries(a.get("since", "check"), errors, None, a.get("ignore"))
+        order, only = [str(self.interp(rx)) for rx in a.get("order") or []], a.get("only")
+        only = str(self.interp(only)) if only is not None else None
+        family = [message(t) for _, t in pool if only and log_match(only, t)]
+        hits, pos = [], 0
+        for n, rx in enumerate(order, 1):
+            at = next((i for i in range(pos, len(pool)) if log_match(rx, pool[i][1])), None)
+            if at is None:
+                where = "since the mark" if n == 1 else f"after the line that matched {n - 1}"
+                self.fail(f"no log line matches order {n} ({rx}) {where}",
+                          family[:8] if only else [message(pool[i][1]) for i in hits], order)
+            hits.append(at)
+            pos = at + 1
+        lines = [message(pool[i][1]) for i in hits]
+        if only:
+            extra = [message(t) for i, (_, t) in enumerate(pool) if i not in hits and log_match(only, t)]
+            if extra:
+                self.fail(f"{len(extra)} more line(s) of the family {only}: {short(extra[0], 120)}", family[:8],
+                          f"only the {len(order)} ordered line(s)")
+        self.rec["seen"], self.rec["expected"] = short(lines), f"{len(order)} in order" + (f", only {only}" if only else "")
+        self.rec["detail"] = "\n".join(lines[:12])
+        return lines
 
     def k_compare_log(self, a):
         base = set(self.lookup(a["with"]) or [])
@@ -2553,7 +2899,7 @@ class Runner:
                 self.calls_file.flush()
             else:
                 buffered.append(entry)
-        self.s = Session(s, record)
+        self.s = self.new_session(s, record)
         results, status, prereq = [], "PASS", None
         try:
             missing = [t for t in REQUIRED if t not in self.s.tools]
@@ -2572,6 +2918,7 @@ class Runner:
             for e in buffered:
                 record(e)
             print(f"run folder: {self.run_win}", flush=True)
+            self.check_install(parse_require(getattr(args, "require_install", None)))
             self.scan_at = list(self.logs.offsets())
             end = time.time() + 120
             while True:
@@ -2598,6 +2945,13 @@ class Runner:
             status = "ABORTED"
             self.warn(f"ABORTED: {e or 'Ctrl-C'}")
             print(f"ABORTED: {e or 'Ctrl-C'}", flush=True)
+        except NotInstalled as e:  # nothing was tested: the plain sentence alone, for the person and for e2e.py
+            prereq = e
+            self.warn(str(e))
+            print(str(e), flush=True)
+            if self.progress:
+                self.progress.write(f"{time.strftime('%H:%M:%S')} {e}\n")
+                self.progress.flush()
         except (SuiteError, RestorePending, GuardError, StepFail, ToolError, SkipCheck, OSError,
                 subprocess.SubprocessError) as e:  # a prerequisite, the server or the machine: STOPPED, exit 2
             prereq = e
@@ -2612,6 +2966,27 @@ class Runner:
                 results.append(self.cur)  # the file that was running
             code = self.finish(results, status, args, prereq)
         return code
+
+    def check_install(self, required):
+        """--require-install: before any file, each DLC folder of the install must hash (e2e_install.dlc_files) to
+        the build under test. Else NotInstalled: the run stops with exit 2 and nothing is tested."""
+        if not required:
+            return
+        le = to_wsl(self.install) if self.install else None
+        seen, bad = {}, []
+        for dlc, want in required.items():
+            try:
+                got = installed_dlc_sha(dlc, le)
+            except Exception as e:  # a missing folder, an unreadable file, no e2e_install: not the build under test
+                got = f"unreadable ({type(e).__name__}: {e})"
+            seen[dlc] = got
+            if str(got).lower() != want:
+                bad.append(dlc)
+        self.install_check = {"required": required, "seen": seen, "ok": not bad}
+        if bad:
+            raise NotInstalled(f"The game does not have the version being tested installed: {', '.join(bad)} "
+                               f"{'differs' if len(bad) == 1 else 'differ'}. Nothing was tested.")
+        print(f"installed version checked: {', '.join(required)}", flush=True)
 
     def finish(self, results, status, args, prereq):
         """keep_ticking off, the saves back when the game is closed, the report; returns the exit code. Each part
@@ -2652,11 +3027,20 @@ class Runner:
                    "server": getattr(self.s, "server", None), "status": "STOPPED" if prereq else status,
                    "files": results, "saves": saves, "plot_restore": self.saves.get("plot_restore", []),
                    "warns": self.warns, "exit": code}
+            if prereq:
+                res["stopped"] = str(prereq)
+            if self.install_check:
+                res["install_check"] = self.install_check
             if self.run_dir and os.path.isdir(self.run_dir):
                 try:
                     write_report(self.run_dir, res)
                 except OSError as e:
                     print(f"scenario.py: the report was not written: {e}", file=sys.stderr, flush=True)
+                else:
+                    try:
+                        plain_summary(self.run_dir, res)
+                    except Exception as e:  # e2e_report missing or broken: report.md and results.json stand
+                        print(f"scenario.py: no summary.md ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
         if held.got:
             print("scenario.py: a signal came during the save restore or the report; it waited for them",
                   file=sys.stderr, flush=True)
@@ -2688,6 +3072,8 @@ def write_report(run_dir, res):
            f"- Totals: {', '.join(f'{k} {v}' for k, v in sorted(totals.items())) or 'nothing ran'}"
            + (f" (run {res['status']})" if res.get("status") in ("ABORTED", "STOPPED", "ERROR") else ""),
            f"- Exit code: {res.get('exit')}", ""]
+    if res.get("stopped"):
+        out[-1:-1] = [f"- Stopped: {cell(res['stopped'])}"]
     if res.get("warns"):
         out += ["## Warnings", ""] + [f"- {cell(w)}" for w in res["warns"]] + [""]
     out += ["| # | file/check | row | status | seen vs expected (first failure) | time | shots |",
@@ -2704,6 +3090,7 @@ def write_report(run_dir, res):
             out += [f"- WARN: {cell(w)}" for w in f.get("warns", [])]
         for c in f["checks"]:
             out += ["", f"## {f['id']}/{c['id']}: {c['status']}", "", f"{c.get('title', '')}", ""]
+            out += [f"{c['say']}", ""] if c.get("say") else []
             if c.get("reason"):
                 out += [f"Reason: {cell(c['reason'])}", ""]
             out += [step_line(s) for s in c.get("steps", [])]
@@ -2774,7 +3161,7 @@ class FakeSession:
     """Canned tool replies for --selftest: {tool: reply or function(args)}."""
 
     def __init__(self, replies):
-        self.replies, self.calls, self.server = replies, [], {"name": "fake"}
+        self.replies, self.calls, self.server, self.tools = replies, [], {"name": "fake"}, set(TOOLS)
 
     def call(self, tool, args, timeout=None):
         if tool not in TOOLS:
@@ -2908,6 +3295,10 @@ def selftest():
     ok(r.read("${hench}", "m_oBehavior>m_oEquipment>m_oEquipmentSlots[*].oEquippedItem>m_nID") == [12, None], "[*]")
     ok(r.holds({"status": "partySelect.membersAvailable", "expect": {"gt": 0}})[0], "status condition")
     ok(r.holds({"count": "hench", "expect": 1})[0], "count skips destroyed pawns")
+    r.rec = {}
+    ok(r.k_count({"find": "hench", "expect": ["L.BioPawn_1"]}) == ["L.BioPawn_1"], "count against a saved list")
+    raises(StepFail, lambda: r.k_count({"find": "hench", "expect": ["L.BioPawn_1", "L.BioPawn_2"]}),
+           "count against a saved list names what went")
     ok(r.holds({"plot": {"bool": 4771}, "expect": True})[0], "plot condition")
     ok(r.holds({"all": [{"count": "hench", "expect": 1}, {"status": "map", "expect": "bioa_ice00"}]})[0], "all")
     ok(not r.holds({"any": [{"count": "hench", "expect": 0}, {"status": "bPlayersOnly", "expect": True}]})[0], "any")
@@ -3099,6 +3490,16 @@ def selftest():
             for frag in ("exactly one kind key", "unknown argument stabel", "unknown variable ${tq}",
                          "console command refused", "cold_start", "needs career", "no such mark"):
                 ok(frag in str(e), f"validation reports '{frag}'")
+        os.remove(os.path.join(suite, "02-bad.yaml"))
+        # A check may be named "macros": its steps are still checked (macro lists are told apart by position).
+        with open(os.path.join(suite, "03-macros.yaml"), "w") as f:
+            f.write("suite: t\ntitle: t\nchecks:\n  - id: macros\n    title: t\n    steps:\n      - use: NO_SUCH_MACRO\n")
+        try:
+            load_all([os.path.join(suite, "03-macros.yaml")])
+            ok(False, "a check named macros is validated")
+        except SuiteError as e:
+            ok("unknown macro NO_SUCH_MACRO" in str(e), "a check named macros is validated")
+        os.remove(os.path.join(suite, "03-macros.yaml"))
 
         # report
         rec = {"i": 1, "kind": "count", "name": "", "status": "FAIL", "t": now_iso(), "ms": 1200, "args": {"find": "hench"},
@@ -3360,6 +3761,241 @@ def selftest():
             except SystemExit as e:
                 code = f"SystemExit: {e}"
             ok(code == 0 and not os.path.exists(pend), "--restore-saves finds PENDING before it holds signals")
+
+        # ---- say, key, assert_log order and only, elapsed, warn bands, window shots, --require-install ----
+        # validation
+        ok(step_errors({"key": "f5"}) and step_errors({"key": "F9"}) and step_errors({"key": "nope"})
+           and step_errors({"key": {"key": "a", "times": 0}}) and step_errors({"key": True}), "key: f5, f9, bad names")
+        ok(not step_errors({"key": {"key": "Esc", "hold_ms": 60, "times": 2, "gap_ms": 400}, "save_as": "press",
+                            "say": "Esc goes to the game."}) and not step_errors({"key": 7}), "a good key step")
+        ok(step_errors({"assert_log": {"order": ["a"], "expect": 1}}) and step_errors({"assert_log": {"order": "a"}})
+           and step_errors({"assert_log": {"order": []}}) and step_errors({"assert_log": {"only": ["a"]}})
+           and not step_errors({"assert_log": {"since": "check", "order": ["a", "b"], "only": "^U"}}),
+           "assert_log order and only")
+        ok(not step_errors({"assert": {"elapsed": {"from": "${press}", "to": {"log": "x", "since": "mark:p"}},
+                                       "expect": {"max": 30}, "warn": {"max": 20}}})
+           and not step_errors({"wait_until": {"elapsed": {"from": "12:00:00.000", "to": {"log": {"regex": "x"}}},
+                                               "expect": {"max": 3}, "warn": {"min": 1}, "timeout": 5}}),
+           "elapsed with warn validates")
+        ok(step_errors({"assert": {"elapsed": {"from": "${press}"}, "expect": 1}})
+           and step_errors({"assert": {"elapsed": {"from": "noon", "to": "${p}"}, "expect": 1}})
+           and step_errors({"assert": {"elapsed": {"from": "${a}", "to": "${b}"}}})
+           and step_errors({"assert": {"elapsed": {"from": "${a}", "to": {"log": {"rx": "x"}}}, "expect": 1}})
+           and step_errors({"live_get": {"object": "o", "property": "p", "warn": {"between": 1}}}),
+           "elapsed and warn errors")
+        ok(step_errors({"status": None, "say": 3}) and not step_errors({"status": None, "say": "Reads the state."})
+           and split_step({"live_get": {"object": "o", "property": "p", "say": "inside"}})[2]["say"] == "inside",
+           "say: a string, beside the kind or inside its mapping")
+        e2 = os.path.join(tmp, "e2")
+        os.makedirs(e2)
+        with open(os.path.join(e2, "10-lift.yaml"), "w") as f:
+            f.write("suite: demo\ntitle: t\nsay: What happens at the lift.\nchecks:\n"
+                    "  - id: lift\n    say: You press Esc.\n    steps:\n"
+                    "      - mark: press\n"
+                    "      - key: esc\n        save_as: press\n        say: Esc goes to the game window.\n"
+                    "      - assert_log: {since: 'mark:press', order: ['^Lift: LS_Idle', '^Lift: LS_Moving'], "
+                    "only: '^Lift: LS_'}\n        say: One trip.\n"
+                    "      - assert:\n          elapsed: {from: '${press}', to: {log: '^Lift: LS_Moving', since: "
+                    "'mark:press'}}\n          expect: {min: 10, max: 30}\n          warn: {min: 15, max: 21}\n"
+                    "        say: In time.\n")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            dry_run(select_checks(load_all([e2]), None, None), {"DLC_MOD_X": "a" * 64})
+        ok(all(s in printed.getvalue() for s in ("say: What happens at the lift.", "say: You press Esc.",
+                                                 "say: Esc goes to the game window.", "DLC_MOD_X must hash")),
+           "--dry-run prints say and the install check")
+        for name in ("e2e.yaml", "E2E.yml", "_inc.yaml", "README.yaml"):
+            with open(os.path.join(e2, name), "w") as f:
+                f.write("mod: X\ndlc: DLC_MOD_X\nruns: []\n")
+        ok([os.path.basename(p) for p in suite_paths([e2])] == ["10-lift.yaml"],
+           "a folder skips e2e.yaml, _* and README*")
+        e2bad = os.path.join(tmp, "e2bad")
+        os.makedirs(e2bad)
+        with open(os.path.join(e2bad, "10-bad.yaml"), "w") as f:
+            f.write("suite: demo\ntitle: t\nsay: [not, a, sentence]\nchecks:\n  - id: c\n    say: 4\n    steps:\n"
+                    "      - key: f5\n      - assert: {elapsed: {from: '${nobody}', to: {log: x, since: 'mark:nope'}}, "
+                    "expect: 1}\n")
+        try:
+            load_all([e2bad])
+            ok(False, "a bad engine-2 suite fails")
+        except SuiteError as e:
+            for frag in ("say: a sentence", "check c: say", "f5 is refused", "unknown variable ${nobody}",
+                         "since: mark:nope"):
+                ok(frag in str(e), f"validation reports '{frag}'")
+
+        # log lines of a mod: LogInternal prefix, times, midnight
+        r3 = Runner(fake)
+        r3.file = {"id": "t", "doc": {}}
+        el = os.path.join(tmp, "e2-DebugLogger.log")
+        with open(el, "w") as f:
+            f.write("[23:59:58.000 info] before the mark\n")
+        r3.logs = Logs(paths=(el, kl))
+        r3.marks = {"check": r3.logs.offsets()}
+        r3.marks["mark:press"] = r3.marks["check"]
+        r3.scan_at, r3.alive_t = list(r3.logs.offsets()), time.time() + 3600
+        d = "LogInternal() from MyModLift MyMod_Deck.TheWorld.PersistentLevel.MyModLift_0: "
+        with open(el, "a") as f:
+            f.write(f"[23:59:59.900 info] {d}Lift: LS_Idle -> LS_Called (the player pressed the button)\n"
+                    f"[23:59:59.950 info] {d}Door: DS_Shut -> DS_Open\n"
+                    f"[00:00:00.400 info] {d}Lift: LS_Called -> LS_Moving (the doors closed)\n"
+                    f"[00:00:17.300 info] {d}Lift: LS_Moving -> LS_Idle (arrived: deck 2)\n")
+        ok(message(d + "Door: x\nmore") == "Door: x" and log_match(r"^Door: x$", d + "Door: x")
+           and log_match("MyModLift_0", d + "Door: x") and not log_match("^Door", "Other: Door"),
+           "a regex matches the whole entry or the mod's words")
+        trip = ["^Lift: LS_Idle -> LS_Called ", "^Lift: LS_Called -> LS_Moving ", "^Lift: LS_Moving -> LS_Idle "]
+        r3.rec = {}
+        got = r3.k_assert_log({"since": "mark:press", "order": trip, "only": "^Lift: LS_"})
+        ok(len(got) == 3 and got[2].startswith("Lift: LS_Moving -> LS_Idle"), "order and only pass")
+        raises(StepFail, lambda: r3.k_assert_log({"since": "mark:press", "order": [trip[1], trip[0]]}),
+               "order: lines out of order")
+        raises(StepFail, lambda: r3.k_assert_log({"since": "mark:press", "order": trip[:2], "only": "^Lift: LS_"}),
+               "only: one more line of the family")
+        ok(len(r3.k_assert_log({"since": "mark:press", "order": trip[:2]})) == 2, "order alone allows later lines")
+        raises(StepFail, lambda: r3.k_assert_log({"since": "mark:press", "only": "^Door: "}), "only alone: none allowed")
+        # the FLUSH that brings info lines out goes at most once a second
+        r3.flushed_t, n0 = 0.0, len(fake.calls)
+        for _ in range(5):
+            r3.holds({"log": {"regex": "^Lift", "since": "mark:press"}, "expect": 3})
+        flushes = lambda: [a for t, a in fake.calls[n0:] if t == "live_console" and a.get("command") == FLUSH]  # noqa: E731
+        ok(len(flushes()) == 1, "five log reads in a second: one flush")
+        time.sleep(1.5)
+        ok(r3.holds({"log": {"regex": "^Lift", "since": "mark:press"}, "expect": 3})[0] and len(flushes()) == 2,
+           "a second later: one more flush")
+        # elapsed from a key press to a log line, across midnight
+        ok(clock("23:59:59.500") == 86399.5 and span(86399.5, 1.25) == 1.75 and span(1.25, 86399.5) == -1.75,
+           "midnight wrap")
+        raises(StepFail, lambda: clock("noon"), "not a time of day")
+        r3.vars = {"press": {"key": "esc", "at_local": "23:59:59.500"}}
+        to_none = {"log": "^Lift: LS_Moving -> LS_Idle ", "since": "mark:press"}
+        held, v, _ = r3.holds({"elapsed": {"from": "${press}", "to": to_none}, "expect": {"min": 10, "max": 30}})
+        ok(held and abs(v - 17.8) < 1e-6, "elapsed from a key press to a log line, across midnight")
+        ok(r3.elapsed({"from": {"log": {"regex": "^Lift: LS_Idle", "since": "mark:press"}},
+                       "to": "${press.at_local}"}) == -0.4, "elapsed from a log line to a time, before it")
+        raises(StepFail, lambda: r3.elapsed({"from": "${press}", "to": {"log": "^never", "since": "mark:press"}}),
+               "no matching line, no elapsed")
+        # warn bands: the expect passes, the value is outside the band: WARN, with the value seen; say copied
+        recs = []
+        cond = {"elapsed": {"from": "${press}", "to": to_none}}
+        with quiet():
+            r3.run_step({"assert": dict(cond, expect={"min": 10, "max": 30}, warn={"min": 15, "max": 17}),
+                         "say": "The lift arrives in time."}, {}, 1, 6, "t", recs)
+            r3.run_step({"assert": dict(cond, expect={"max": 10}, warn={"min": 15, "max": 17})}, {}, 2, 6, "t", recs)
+            r3.run_step({"assert": dict(cond, expect={"min": 10, "max": 30}, warn={"min": 15, "max": 21})},
+                        {}, 3, 6, "t", recs)
+            r3.run_step({"live_get": {"object": "L.BioPawn_1", "property": "Tag", "expect": "hench_extra",
+                                      "warn": "hench_other"}}, {}, 4, 6, "t", recs)
+            r3.run_step({"wait_until": {"status": "worldTicks", "expect": {"min": 1}, "warn": {"min": 10},
+                                        "timeout": 2}}, {}, 5, 6, "t", recs)
+            r3.run_step({"assert_log": {"since": "mark:press", "errors": False, "regex": "^Lift: ", "expect": 3,
+                                        "warn": {"max": 2}}}, {}, 6, 6, "t", recs)
+        ok([x["status"] for x in recs] == ["WARN", "FAIL", "ok", "WARN", "WARN", "WARN"], "warn bands: WARN, not FAIL")
+        ok(recs[0]["seen"] == "17.8" and "warn band min 15 max 17" in recs[0]["expected"]
+           and recs[0]["say"] == "The lift arrives in time." and recs[1]["say"] == "", "the seen value and say kept")
+        # key: post_key per press, the last press kept, f5 refused before anything is sent
+        posts = []
+
+        def fake_key(key, hold_ms):
+            posts.append((key, hold_ms))
+            return {"key": key, "vk": 27, "scan": 1, "pid": 1, "hwnd": 2, "at_utc": "x",
+                    "at_local": f"10:00:0{len(posts)}.000"}
+        r3.post_key = fake_key
+        with quiet():
+            r3.run_step({"key": {"key": "Esc", "times": 2, "gap_ms": 100}, "save_as": "press2",
+                         "say": "Esc at level ${level}."}, {"level": 3}, 1, 1, "t", recs)
+            ok(recs[-1]["status"] == "ok" and posts == [("esc", 60)] * 2 and r3.vars["press2"]["at_local"] == "10:00:02.000"
+               and recs[-1]["say"] == "Esc at level 3.", "key: two presses, save_as keeps the last, say filled")
+            r3.run_step({"key": "f5"}, {}, 1, 1, "t", recs)
+            ok(recs[-1]["status"] == "FAIL" and "refused" in recs[-1]["detail"] and len(posts) == 2, "key f5 refused")
+            slept, mono, real_mono = [], [100.0], time.monotonic
+            r3.sleep, time.monotonic = slept.append, lambda: mono[0]
+            try:  # a send that takes 0.15 s, then one that takes no time
+                r3.post_key = lambda key, hold_ms: mono.__setitem__(0, mono[0] + 0.15) or fake_key(key, hold_ms)
+                r3.run_step({"key": {"key": "esc", "times": 2, "gap_ms": 100}}, {}, 1, 1, "t", recs)
+                r3.post_key = fake_key
+                r3.run_step({"key": {"key": "esc", "times": 2, "gap_ms": 400}}, {}, 1, 1, "t", recs)
+            finally:
+                del r3.sleep
+                time.monotonic = real_mono
+            ok(slept == [0.0, 0.4], f"key: gap_ms counts from the start of the press before: {slept}")
+            r3.post_key = lambda key, hold_ms: (_ for _ in ()).throw(RuntimeError("no game window"))
+            r3.run_step({"key": "esc", "optional": True}, {}, 1, 1, "t", recs)
+            ok(recs[-1]["status"] == "WARN" and "did not reach the game" in recs[-1]["detail"], "a key without a window")
+        # say in the results: file, check, step
+        doc = {"suite": "s", "title": "t", "say": "File at level ${lvl}.",
+               "checks": [{"id": "c", "say": "Check say.", "steps": [{"status": None, "say": "Step say."}]}]}
+        with quiet():
+            fr = r3.run_file({"id": "e", "path": "x", "doc": doc, "vars": {"lvl": 4}, "macros": {}}, doc["checks"])
+        ok(fr["say"] == "File at level 4." and fr["checks"][0]["say"] == "Check say."
+           and fr["checks"][0]["steps"][0]["say"] == "Step say." and fr["checks"][0]["status"] == "PASS",
+           "say copied into the results")
+        # screenshots: the game window by its class first, else game_screenshot
+        r3.run_dir, r3.install, r3.check_id = os.path.join(tmp, "run-shots"), r"C:\Games\LE", "c"
+        r3.run_win, r3.cur, shots, n0 = to_win(r3.run_dir), {"warns": [], "shots": []}, [], len(fake.calls)
+        def fake_shot(path, w):
+            shots.append((path, w))
+            with open(path, "wb") as f:
+                f.write(b"\x89PNG")
+            return {"path": path, "w": w, "h": 720}
+        r3.window_shot = fake_shot
+        r3.k_screenshot({"name": "dock"})
+        ok(len(shots) == 1 and shots[0][0].endswith("-dock.png") and "window capture" in r3.rec["detail"]
+           and not any(t == "game_screenshot" for t, _ in fake.calls[n0:]), "screenshot: the window capture first")
+        r3.window_shot = lambda path, w: shots.append((path, w)) or {"path": path, "w": w, "h": 720}
+        r3.k_screenshot({"name": "nofile"})
+        ok(any(t == "game_screenshot" for t, _ in fake.calls[n0:]) and "wrote no file" in r3.rec["detail"],
+           "screenshot: a window capture that wrote no file falls back")
+        r3.window_shot = lambda path, w: (_ for _ in ()).throw(RuntimeError("the window is minimized"))
+        r3.k_screenshot({"name": "dock2"})
+        ok(any(t == "game_screenshot" for t, _ in fake.calls[n0:]) and "minimized" in r3.rec["detail"]
+           and len(r3.cur["shots"]) == 3, "screenshot: game_screenshot when the window capture fails")
+        # le1_running reads the whole task list; a failed read counts as running
+        sv = {"image": "svchost.exe", "pid": 4, "session": "Services", "mem_kb": 1}
+        with patched(tasklist_rows=lambda: [sv, {"image": "MassEffect1.exe", "pid": 9, "session": "Console",
+                                                 "mem_kb": 1}]):
+            ok(le1_running(), "the game in the task list")
+        with patched(tasklist_rows=lambda: [sv]):
+            ok(not le1_running(), "no game in the task list")
+        with patched(tasklist_rows=lambda: (_ for _ in ()).throw(RuntimeError("tasklist failed"))):
+            ok(le1_running(), "a failed read counts as running")
+        # --require-install: a different install stops the run before any file, exit 2, and the report says so
+        ok(parse_require(["DLC_MOD_X=" + "A" * 64]) == {"DLC_MOD_X": "a" * 64}, "--require-install parsed")
+        raises(SuiteError, lambda: parse_require(["DLC_MOD_X=abc"]), "--require-install with a short hash")
+        summaries, le = [], {"legendaryEditionDir": r"C:\Games\LE", "le1GamePath": r"C:\Games\LE\Game\ME1"}
+        fake4, r4 = FakeSession({"le_status": le}), Runner(None)
+        r4.new_session = lambda s, record: fake4
+        sel = [({"id": "e", "path": "x", "doc": {"suite": "demo", "title": "t", "checks": [{"id": "c", "steps": []}]},
+                 "vars": {}, "macros": {}}, [{"id": "c", "steps": []}])]
+        args4 = argparse.Namespace(paths=["x"], out=os.path.join(tmp, "out-e2"),
+                                   require_install=["DLC_MOD_X=" + "b" * 64])
+        printed = io.StringIO()
+        with quiet(), patched(le1_running=lambda: True, installed_dlc_sha=lambda dlc, le=None: "a" * 64,
+                              plain_summary=lambda run_dir, res: summaries.append((run_dir, res))):
+            with contextlib.redirect_stdout(printed):
+                code = r4.go(sel, args4, {})
+        sent = {t for t, _ in fake4.calls}
+        line = "The game does not have the version being tested installed: DLC_MOD_X differs. Nothing was tested."
+        ok(code == 2 and summaries and summaries[0][1]["stopped"] == line and summaries[0][1]["exit"] == 2
+           and line in printed.getvalue() and not sent & {"live_status", "live_console", "live_call"}
+           and summaries[0][1]["install_check"]["ok"] is False, "--require-install mismatch: exit 2, nothing tested")
+        with open(os.path.join(r4.run_dir, "report.md")) as f:
+            ok(line in f.read(), "report.md says why nothing was tested")
+        r5 = Runner(fake)
+        with quiet(), patched(installed_dlc_sha=lambda dlc, le=None: "b" * 64):
+            r5.check_install({"DLC_MOD_X": "b" * 64})
+        ok(r5.install_check["ok"], "--require-install: the same hash goes on")
+        with patched(installed_dlc_sha=lambda dlc, le=None: (_ for _ in ()).throw(OSError("no such folder"))):
+            raises(NotInstalled, lambda: r5.check_install({"DLC_MOD_X": "b" * 64}), "an unreadable install differs")
+        # summary.md: a missing e2e_report warns, and the run's end goes on
+        r6 = Runner(fake)
+        r6.run_dir = os.path.join(tmp, "run-nosummary")
+        os.makedirs(r6.run_dir)
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                patched(le1_running=lambda: False,
+                        plain_summary=lambda run_dir, res: (_ for _ in ()).throw(ImportError("no e2e_report"))):
+            code = r6.finish([], "PASS", argparse.Namespace(paths=[]), None)
+        ok(code == 0 and "no summary.md" in err.getvalue()
+           and os.path.isfile(os.path.join(r6.run_dir, "results.json")), "no e2e_report: warned, report written")
     print(f"selftest: {passed[0]} checks passed")
     return 0
 
@@ -3386,6 +4022,9 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="validate offline and print the plan")
     p.add_argument("--out", help="report root (Windows or /mnt path)")
     p.add_argument("--unattended", action="store_true", help="checks that need a person become SKIP")
+    p.add_argument("--require-install", action="append", metavar="DLC=SHA256",
+                   help="before any file, the installed DLC folder must hash to SHA256 (e2e_install.dlc_files), else "
+                        "exit 2 and nothing is tested; repeatable")
     p.add_argument("--restore-saves", nargs="?", const="", metavar="BACKUP_DIR", help="restore a save backup, game closed")
     p.add_argument("--selftest", action="store_true", help="check the runner's own logic offline")
     args = p.parse_args()
@@ -3397,9 +4036,10 @@ def main():
         if not args.paths:
             p.print_usage(sys.stderr)
             return 2
+        required = parse_require(args.require_install)
         selected = select_checks(load_all(args.paths), args.only, args.start)
         if args.dry_run:
-            return dry_run(selected)
+            return dry_run(selected, required)
         s = settings()
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, on_signal)

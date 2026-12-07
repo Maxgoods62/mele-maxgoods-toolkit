@@ -85,7 +85,7 @@ All are optional environment variables. The scripts read the environment first, 
 
 | Variable | Default | What |
 |---|---|---|
-| `MELE_LE_DIR` | the registry | The Legendary Edition folder. Also read by lectool and `build.sh --install` and `--uninstall`, as a Windows path. |
+| `MELE_LE_DIR` | the registry | The Legendary Edition folder. Also read by lectool, `build.sh --install` and `--uninstall`, `e2e.py` and `e2e_install.py`, as a Windows path. |
 | `MELE_BACKUP_DIR` | `%LOCALAPPDATA%\mele-mcp\backups` | Backup root, `<backups>` below. |
 | `MELE_LEVELS_JSON` | `%LOCALAPPDATA%\MeleBridge\LE1\levels.json` | The file `level_build` writes. For tests: MeleBridge ignores this setting. |
 | `MELE_ID_RESERVATIONS` | `%LOCALAPPDATA%\mele-mcp\id-reservations.json` | The ids `id_alloc` reserved. For tests. |
@@ -95,6 +95,7 @@ All are optional environment variables. The scripts read the environment first, 
 | `MELE_OUT` | `%LOCALAPPDATA%\mele-mcp\server` | Scripts: the publish folder, as a Windows path. In a git worktree `deploy.sh` has no default and asks for it. |
 | `MELE_DLL` | `<MELE_OUT>\MeleMcp.dll` | The server that `mcp_call.py`, `mcp_smoke.py` and `scenario.py` run. |
 | `MELE_SCENARIO_OUT` | `%LOCALAPPDATA%\mele-mcp\scenarios` | `scenario.py` report root, after `--out` and the first file's `out`. |
+| `MELE_E2E_STORE` | `%LOCALAPPDATA%\mele-mcp\e2e` | `e2e.py`: its run folders and the mod versions it puts back, as a Windows path. `E2E_STORE` in the environment wins. |
 | `MELE_VS` | `vswhere`, Visual Studio 18 | Bridge build: the Visual Studio folder, as a WSL path. |
 | `MELE_LEXASIS` | `%LOCALAPPDATA%\mele-asi-build\MeleBridge\LExASIs` | Bridge build: the LExASIs checkout, as a WSL path on the Windows disk. |
 | `MELE_STAGE` | `dist/` next to `build.sh` | Bridge build: where the `.asi` and `.pdb` go. |

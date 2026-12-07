@@ -70,7 +70,7 @@ The scripts in `tools/mele-mcp/scripts` use the Python standard library, plus on
 
 | Package | Version | License | Used by |
 |---|---|---|---|
-| [PyYAML](https://github.com/yaml/pyyaml) (Debian/Ubuntu `python3-yaml`) | 6.0.1 | MIT | `scenario.py` reads `.yaml` suites with it when it is installed. Without it only `.json` suites load. |
+| [PyYAML](https://github.com/yaml/pyyaml) (Debian/Ubuntu `python3-yaml`) | 6.0.1 | MIT | `scenario.py` reads `.yaml` suites with it when it is installed. Without it only `.json` suites load. `e2e.py` needs it for `e2e.yaml`. |
 
 ## The release zip
 

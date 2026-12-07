@@ -368,7 +368,11 @@ Run these scripts from WSL, inside the `tools/mele-mcp` folder. A variable in th
 | `scripts/mcp_call.py <tool> ['<json>']` | Calls one tool with a fresh server. It exits 1 on a tool error. |
 | `scripts/mcp_smoke.py [package]` | Runs `initialize`, `tools/list`, `le_status`, `pkg_info` on an LE1 package, `pkg_info` on a missing file and `pkg_info` without `game`, which must both fail. It also fails when a tool that takes `game` does not require it. |
 | `scripts/scenario.py` | Runs in-game test suites, LE1 only: see [docs/scenarios.md](../../docs/scenarios.md). |
-| `scripts/test.sh [--allow-skips] [dotnet test args]` | Builds lectool, then runs `tests/MeleMcp.Core.Tests` and `scenario.py --selftest`. Tests that need the game skip without it, and none writes into it. A skipped test fails the run unless `--allow-skips` is given. |
+| `scripts/e2e.py TESTS_DIR [--build]` | Tests a mod in LE1 from start to end: build, install, game start, `scenario.py`, then the saves and the installed version put back. See [docs/e2e.md](../../docs/e2e.md). |
+| `scripts/e2e_win.py`, `scripts/win/` | The Windows side of the in-game tests: the whole task list, the game's process and start time, keys posted to the game window, pictures of that window. |
+| `scripts/e2e_install.py` | The hash of a DLC folder, M3's install record, and a copy of the installed version that M3 can install again. |
+| `scripts/e2e_report.py RUN_DIR` | Writes `summary.md`, the plain-words page of a test run. |
+| `scripts/test.sh [--allow-skips] [dotnet test args]` | Builds lectool, then runs `tests/MeleMcp.Core.Tests` and the offline `--selftest` of `scenario.py`, `e2e_win.py`, `e2e_install.py`, `e2e_report.py` and `e2e.py`. Tests that need the game skip without it, and none writes into it. A skipped test fails the run unless `--allow-skips` is given. |
 
 ```sh
 ./scripts/deploy.sh

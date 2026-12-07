@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Runs the toolkit's tests: tests/MeleMcp.Core.Tests (lectool is built first, for its tests) and scenario.py --selftest.
+# Runs the toolkit's tests: tests/MeleMcp.Core.Tests (lectool is built first, for its tests), then the offline
+# self-tests of scenario.py and of the e2e scripts (e2e_win.py, e2e_install.py, e2e_report.py, e2e.py).
 #   scripts/test.sh [--allow-skips] [dotnet test args]    e.g. scripts/test.sh --filter WriteGuard
 # Runs in WSL. Settings as for deploy.sh: the environment, then tools/mele-mcp/build.env.
 #   MELE_DOTNET   the Windows dotnet.exe, as a WSL path (default: dotnet.exe on PATH; global.json pins the SDK)
@@ -83,5 +84,8 @@ rm -f "$RESULTS/test.trx"
     --logger "trx;LogFileName=test.trx" --results-directory "$(wslpath -w "$RESULTS")" \
     ${args[@]+"${args[@]}"} < /dev/null >> "$log" 2>&1 || status=1
 python3 -I "$HERE/test_report.py" "$log" "$RESULTS/test.trx" ${report[@]+"${report[@]}"} || status=1
-python3 -I -u "$HERE/scenario.py" --selftest || status=1
+# Offline, no game and no Windows call: each one runs even when an earlier one failed.
+for script in scenario.py e2e_win.py e2e_install.py e2e_report.py e2e.py; do
+    python3 -I -u "$HERE/$script" --selftest || { echo "test.sh: $script --selftest failed" >&2; status=1; }
+done
 exit $status
